@@ -1,0 +1,45 @@
+version: 2
+
+sources:
+  - name: raw
+    description: >
+      Raw event logs landed by `pipelines/generate_events.py` as local Parquet / JSONL files.
+      dbt-duckdb reads them in place through `external_location`; nothing is copied.
+    tables:
+      - name: user_exposures
+        description: >
+          Client-side exposure events fired when a user reaches the checkout screen with the
+          experiment flag. Contains replayed events and inconsistent variant labels.
+        meta:
+          external_location: "read_parquet('{{ env_var('RAW_DATA_DIR', '../data/raw') }}/user_exposures.parquet')"
+
+      - name: checkout_orders
+        description: >
+          Order change-data-capture rows: one `placed` row per order plus a `canceled` row when
+          the order is canceled later. Contains replayed CDC events.
+        meta:
+          external_location: "read_parquet('{{ env_var('RAW_DATA_DIR', '../data/raw') }}/checkout_orders.parquet')"
+
+      - name: courier_deliveries
+        description: >
+          Courier-app events (assigned, picked up, delivered, failed), one JSONL file per
+          ingestion date. Contains retried events, events that arrive days late, and legacy
+          epoch-millisecond timestamps.
+        meta:
+          # struct_pack instead of a {...} literal: dbt-duckdb runs str.format on this template.
+          # Every column is read as VARCHAR because event_at mixes strings and epoch numbers.
+          external_location: >-
+            read_json('{{ env_var('RAW_DATA_DIR', '../data/raw') }}/courier_deliveries/*.jsonl',
+              format = 'newline_delimited',
+              columns = struct_pack(courier_event_id := 'VARCHAR', order_id := 'VARCHAR',
+                                    courier_id := 'VARCHAR', event_type := 'VARCHAR',
+                                    event_at := 'VARCHAR', ingested_at := 'VARCHAR'),
+              filename = true)
+
+      - name: user_pre_experiment_history
+        description: >
+          Extract of each user's orders in the 30 days before the experiment, used as the CUPED
+          covariate. The extract ran a day late, so it also contains experiment-period orders
+          that must not leak into the covariate.
+        meta:
+          external_location: "read_parquet('{{ env_var('RAW_DATA_DIR', '../data/raw') }}/user_pre_experiment_history.parquet')"

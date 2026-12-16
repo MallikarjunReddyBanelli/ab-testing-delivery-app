@@ -1,0 +1,123 @@
+"""Shared fixtures: hermetic scenario warehouses built from scratch in temp directories.
+
+Each scenario runs the real pipeline (generator -> dbt build) into its own folder, so tests
+never touch `data/` and never depend on what `make` produced before.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import duckdb
+import pytest
+
+from pipelines.generate_events import ScenarioConfig, generate
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+DBT_BIN = Path(sys.executable).with_name("dbt")
+
+SCENARIOS: dict[str, ScenarioConfig] = {
+    "healthy": ScenarioConfig(),
+    "srm": ScenarioConfig(srm=True),
+    "cancel_spike": ScenarioConfig(cancel_spike=True),
+    "flat": ScenarioConfig(conversion_lift_pp=0.0),
+}
+
+
+@dataclass
+class Scenario:
+    name: str
+    root: Path
+    config: ScenarioConfig
+    manifest: dict = field(default_factory=dict)
+
+    @property
+    def raw_dir(self) -> Path:
+        return self.root / "raw"
+
+    @property
+    def duckdb_path(self) -> Path:
+        return self.root / "warehouse" / "delivery.duckdb"
+
+    @property
+    def reports_dir(self) -> Path:
+        return self.root / "reports"
+
+    @property
+    def truth(self) -> dict[str, int]:
+        return self.manifest["ground_truth"]
+
+    def env(self) -> dict[str, str]:
+        return {
+            **os.environ,
+            "RAW_DATA_DIR": str(self.raw_dir),
+            "DUCKDB_PATH": str(self.duckdb_path),
+            "REPORTS_DIR": str(self.reports_dir),
+            "DO_NOT_TRACK": "1",
+        }
+
+    def connect(self) -> duckdb.DuckDBPyConnection:
+        return duckdb.connect(str(self.duckdb_path), read_only=True)
+
+    def scalar(self, sql: str):
+        with self.connect() as con:
+            return con.execute(sql).fetchone()[0]
+
+
+def run_dbt(scenario: Scenario, *args: str) -> subprocess.CompletedProcess:
+    cmd = [
+        str(DBT_BIN),
+        *args,
+        "--project-dir",
+        str(REPO_ROOT / "dbt"),
+        "--profiles-dir",
+        str(REPO_ROOT / "dbt"),
+        "--target-path",
+        str(scenario.root / "dbt_target"),
+        "--log-path",
+        str(scenario.root / "dbt_logs"),
+    ]
+    result = subprocess.run(cmd, env=scenario.env(), capture_output=True, text=True, check=False)
+    if result.returncode != 0:
+        raise AssertionError(f"dbt {' '.join(args)} failed:\n{result.stdout[-4000:]}")
+    return result
+
+
+def build_scenario(name: str, root: Path) -> Scenario:
+    scenario = Scenario(name=name, root=root, config=SCENARIOS[name])
+    scenario.manifest = generate(scenario.config, scenario.raw_dir)
+    scenario.duckdb_path.parent.mkdir(parents=True, exist_ok=True)
+    run_dbt(scenario, "build")
+    return scenario
+
+
+class ScenarioCache:
+    """Builds each named scenario at most once per test session."""
+
+    def __init__(self, factory: pytest.TempPathFactory) -> None:
+        self._factory = factory
+        self._built: dict[str, Scenario] = {}
+
+    def get(self, name: str) -> Scenario:
+        if name not in self._built:
+            self._built[name] = build_scenario(name, self._factory.mktemp(f"scenario_{name}"))
+        return self._built[name]
+
+
+@pytest.fixture(scope="session")
+def scenarios(tmp_path_factory: pytest.TempPathFactory) -> ScenarioCache:
+    return ScenarioCache(tmp_path_factory)
+
+
+@pytest.fixture(scope="session")
+def healthy(scenarios: ScenarioCache) -> Scenario:
+    return scenarios.get("healthy")
+
+
+def read_manifest(raw_dir: Path) -> dict:
+    return json.loads((raw_dir / "_manifest.json").read_text())

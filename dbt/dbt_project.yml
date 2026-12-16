@@ -1,0 +1,47 @@
+name: ab_testing_delivery
+version: "1.0.0"
+config-version: 2
+profile: ab_testing_delivery
+
+model-paths: ["models"]
+seed-paths: ["seeds"]
+test-paths: ["tests"]
+macro-paths: ["macros"]
+analysis-paths: ["analyses"]
+target-path: "target"
+clean-targets: ["target", "dbt_packages", "logs"]
+
+flags:
+  send_anonymous_usage_stats: false  # fully offline, no telemetry
+
+vars:
+  # Courier events ingested more than this many minutes after they happened are "late-arriving".
+  late_arrival_threshold_mins: 60
+
+models:
+  ab_testing_delivery:
+    staging:
+      +schema: staging
+      +materialized: view
+    intermediate:
+      +schema: intermediate
+      +materialized: view
+    marts:
+      +schema: marts
+      +materialized: table
+
+seeds:
+  ab_testing_delivery:
+    +schema: reference
+    experiments:
+      +column_types:
+        experiment_id: varchar
+        start_at: timestamp
+        end_at: timestamp
+        pre_period_days: integer
+    experiment_variants:
+      +column_types:
+        experiment_id: varchar
+        variant: varchar
+        is_control: boolean
+        expected_allocation: double

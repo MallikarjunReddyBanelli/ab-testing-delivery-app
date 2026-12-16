@@ -1,0 +1,46 @@
+version: 2
+
+seeds:
+  - name: experiments
+    description: >
+      Experiment registry. One row per experiment; the single source of truth for the
+      experiment window and pre-period length (the event generator reads this file too).
+    columns:
+      - name: experiment_id
+        data_tests: [unique, not_null]
+      - name: start_at
+        description: Inclusive window start (UTC).
+        data_tests: [not_null]
+      - name: end_at
+        description: Exclusive window end (UTC).
+        data_tests: [not_null]
+      - name: pre_period_days
+        description: Length of the CUPED covariate window before `start_at`.
+        data_tests: [not_null]
+    data_tests:
+      - expression_is_true:
+          arguments:
+            expression: "end_at > start_at and pre_period_days > 0"
+
+  - name: experiment_variants
+    description: Variants per experiment with the allocation the assignment service targets.
+    columns:
+      - name: experiment_id
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('experiments')
+                field: experiment_id
+      - name: variant
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: ["control", "treatment"]
+      - name: expected_allocation
+        data_tests:
+          - not_null
+          - expression_is_true:
+              arguments:
+                expression: "expected_allocation > 0 and expected_allocation < 1"

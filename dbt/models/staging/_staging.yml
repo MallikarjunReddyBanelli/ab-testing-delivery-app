@@ -1,0 +1,123 @@
+version: 2
+
+models:
+  - name: stg_user_exposures
+    description: Exposure events with replays removed, types cast and variant labels normalised.
+    columns:
+      - name: exposure_event_id
+        description: Client event id; unique after replay removal.
+        data_tests: [unique, not_null]
+      - name: user_id
+        data_tests: [not_null]
+      - name: experiment_id
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('experiments')
+                field: experiment_id
+      - name: variant
+        description: Normalised label (`lower(trim(raw))`); the raw label stays in `variant_raw`.
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: ["control", "treatment"]
+      - name: exposed_at
+        data_tests: [not_null]
+      - name: received_at
+        data_tests:
+          - not_null
+          - expression_is_true:
+              arguments:
+                expression: "received_at >= exposed_at"
+      - name: platform
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: ["ios", "android", "web"]
+
+  - name: stg_checkout_orders
+    description: One row per order in its latest CDC state, with net order value derived.
+    columns:
+      - name: order_id
+        data_tests: [unique, not_null]
+      - name: user_id
+        data_tests: [not_null]
+      - name: order_status
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: ["placed", "canceled"]
+      - name: order_type
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: ["food", "parcel"]
+      - name: placed_at
+        data_tests: [not_null]
+      - name: canceled_at
+        description: Set only for canceled orders.
+        data_tests:
+          - expression_is_true:
+              arguments:
+                expression: "(is_canceled and canceled_at >= placed_at) or (not is_canceled and canceled_at is null)"
+      - name: net_order_value
+        description: Item subtotal minus discounts, before delivery fee (USD).
+        data_tests:
+          - not_null
+          - expression_is_true:
+              arguments:
+                expression: "net_order_value >= 0"
+      - name: currency
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: ["USD"]
+
+  - name: stg_courier_deliveries
+    description: >
+      Courier events with retries removed and both timestamp formats parsed. `event_at` is the
+      business time used downstream; `ingested_at` only measures how late the event arrived.
+    columns:
+      - name: courier_event_id
+        data_tests: [unique, not_null]
+      - name: order_id
+        data_tests: [not_null]
+      - name: event_type
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: ["courier_assigned", "picked_up", "delivered", "delivery_failed"]
+      - name: event_at
+        data_tests: [not_null]
+      - name: ingestion_lag_mins
+        description: Minutes between the event happening and it landing in the lake.
+        data_tests:
+          - not_null
+          - expression_is_true:
+              arguments:
+                expression: "ingestion_lag_mins >= 0"
+      - name: is_late_arriving
+        description: True when the event arrived after `late_arrival_threshold_mins`.
+        data_tests: [not_null]
+
+  - name: stg_user_pre_experiment_history
+    description: Pre-period order extract with duplicates removed.
+    columns:
+      - name: order_id
+        data_tests: [unique, not_null]
+      - name: user_id
+        data_tests: [not_null]
+      - name: order_placed_at
+        data_tests: [not_null]
+      - name: net_order_value
+        data_tests:
+          - not_null
+          - expression_is_true:
+              arguments:
+                expression: "net_order_value >= 0"

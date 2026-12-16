@@ -1,0 +1,10 @@
+# No secrets live here: the warehouse is a local DuckDB file whose path comes from the
+# environment (the Makefile sets it). Run dbt from the repo root with `make transform`,
+# or export DUCKDB_PATH / RAW_DATA_DIR and pass `--profiles-dir dbt --project-dir dbt`.
+ab_testing_delivery:
+  target: dev
+  outputs:
+    dev:
+      type: duckdb
+      path: "{{ env_var('DUCKDB_PATH', '../data/warehouse/delivery.duckdb') }}"
+      threads: 4

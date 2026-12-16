@@ -1,0 +1,2 @@
+experiment_id,experiment_name,hypothesis,start_at,end_at,pre_period_days,randomization_unit,primary_metric
+exp_eta_promise_checkout,ETA promise at checkout,"Showing a guaranteed delivery window at checkout raises checkout conversion without hurting cancellations or delivery reliability.",2026-11-02 00:00:00,2026-11-16 00:00:00,30,user,conversion_rate

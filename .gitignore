@@ -1,0 +1,38 @@
+# --- secrets & local environment -------------------------------------------
+.env
+.env.*
+!.env.example
+.venv/
+venv/
+.streamlit/secrets.toml
+
+# --- generated data: never committed, rebuilt by `make seed transform analyze`
+data/
+reports/
+*.duckdb
+*.duckdb.wal
+*.parquet
+*.jsonl
+
+# --- dbt artifacts ----------------------------------------------------------
+dbt/target/
+dbt/logs/
+dbt/dbt_packages/
+dbt/.user.yml
+logs/
+
+# --- python tooling ---------------------------------------------------------
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+*.egg-info/
+build/
+dist/
+
+# --- editors / OS -------------------------------------------------------------
+.DS_Store
+.idea/
+.vscode/
+*.swp

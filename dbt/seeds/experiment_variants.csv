@@ -1,0 +1,3 @@
+experiment_id,variant,is_control,expected_allocation,description
+exp_eta_promise_checkout,control,true,0.5,Standard ETA estimate text at checkout
+exp_eta_promise_checkout,treatment,false,0.5,Guaranteed delivery-window badge with an on-time promise at checkout
