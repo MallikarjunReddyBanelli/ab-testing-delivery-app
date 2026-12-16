@@ -34,7 +34,7 @@ guardrails:
     tolerance: 2.0     # +2 minutes
     unit: mins
   late_delivery_rate:
-    label: Late delivery rate (past the promised ETA)
+    label: Late delivery rate
     direction: increase_is_bad
     tolerance: 0.02    # +2 percentage points
     unit: rate

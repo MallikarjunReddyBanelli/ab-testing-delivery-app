@@ -9,8 +9,11 @@ Instructions for AI coding agents (and humans) working in this repository.
 | Install (Python 3.12, pinned lock) | `make setup` |
 | Generate raw data + load seeds | `make seed` (knobs: `SRM=1`, `CANCEL_SPIKE=1`, `CONVERSION_LIFT_PP=0`, `SEED`, `USERS`) |
 | Build the warehouse + data tests | `make transform` |
-| Statistics (writes `reports/` + `analysis.*`) | `make analyze` |
-| Data tests + unit/integration tests | `make test` |
+| Statistics + AI memo (writes `reports/` and `analysis.*`) | `make analyze` |
+| Data tests + full pytest suite | `make test` |
+| AI evals only / against a live LLM | `make eval` / `make eval LIVE=1` |
+| Dashboard | `make dashboard` |
+| Everything | `make all` |
 | Lint / format | `make lint` / `make format` |
 | Re-pin dependencies | edit `requirements.in`, then `make lock` |
 
@@ -22,13 +25,19 @@ Run dbt through `make`, or export `DUCKDB_PATH` and `RAW_DATA_DIR` and pass
 - `pipelines/generate_events.py`: deterministic raw event generator. It also writes
   `_manifest.json`, the ground-truth count of every injected edge case.
 - `dbt/`: `staging` (dedupe, cast, normalise) -> `intermediate` (assignment, attribution,
-  delivery outcomes, CUPED covariates) -> `marts` (star schema + `mart_experiment_summary` +
+  delivery outcomes, CUPED covariates) -> `marts` (star schema, `mart_experiment_summary`,
   `mart_data_quality_audit`). Seeds in `dbt/seeds/` are the single source of truth for the
   experiment window and allocation.
 - `src/stats_engine.py`: pure estimator functions plus an orchestrator that reads
   `marts.fct_experiment_user_metrics` and writes `reports/stats_results.json` and the
-  `analysis` schema. `config/decision_policy.yml` holds alpha, SRM threshold and guardrails.
-- `tests/`: pytest. `conftest.py` builds each scenario warehouse from scratch in a temp dir.
+  `analysis` schema. `config/decision_policy.yml` holds alpha, the SRM threshold and the
+  guardrail tolerances.
+- `src/decision_policy.py`: guardrail classification and the hard decision rules.
+- `src/ai_readout.py`, `src/llm_providers.py` and `src/memo_schema.py`: the evidence pack,
+  providers, validators and the repair/fallback loop.
+- `app/dashboard.py`: Streamlit app. Read-only. Uses short-lived connections.
+- `tests/`: `conftest.py` builds each scenario warehouse (healthy, srm, cancel_spike, flat)
+  from scratch in a temp dir, so tests never depend on `data/`.
 
 ## Rules
 
@@ -38,14 +47,19 @@ Run dbt through `make`, or export `DUCKDB_PATH` and `RAW_DATA_DIR` and pass
 2. **Determinism is a feature.** The generator must stay byte-identical for a given seed. Draw
    randomness from the component's own stream and draw it unconditionally, so a scenario toggle
    changes only the component it targets (tests enforce this).
-3. **Every injected edge case needs a ground-truth counter** in the manifest and a test that the
-   warehouse removes or flags exactly that many rows.
+3. **Every injected edge case needs a ground-truth counter** in the manifest, a row in
+   `mart_data_quality_audit`, and an equality test in `tests/test_pipeline_integrity.py`.
 4. **dbt naming:** `stg_` (one source, cleaned), `int_` (business logic), `dim_` / `fct_`
    (star schema), `mart_` (reporting rollups). Every model gets a YAML entry with column tests.
    No dbt packages: generic tests live in `dbt/macros/`.
-5. **Pin everything.** Add direct dependencies to `requirements.in` with `==`, then `make lock`.
-6. **Statistics:** every estimator must have a test against an independent reference
-   (statsmodels / SciPy / cluster-robust OLS) and stay calibrated in the A/A simulation tests.
-   Inference happens at the randomisation unit (user); order-level ratios use the delta method.
-7. **Verify before claiming.** A change is done when `make transform`, `make analyze` and
-   `make test` pass.
+5. **Statistics:** every estimator needs a test against an independent reference
+   (statsmodels / SciPy / cluster-robust OLS) and must stay calibrated in the A/A simulation
+   tests. Inference happens at the randomisation unit (user); order-level ratios use the delta
+   method.
+6. **AI agent:** never weaken a validator or a hard rule to make a model pass. Every number
+   in a memo must come from `src/formatting.py` via a fact in the evidence pack. A new fact
+   needs SQL that returns exactly one value. A new failure mode gets an adversarial eval in
+   `tests/test_ai_evals.py`.
+7. **Pin everything.** Add direct dependencies to `requirements.in` with `==`, then `make lock`.
+8. **Verify before claiming.** A change is done when `make transform`, `make analyze`,
+   `make test` and `make lint` all pass.

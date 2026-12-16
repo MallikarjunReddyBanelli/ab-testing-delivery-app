@@ -1,0 +1,12 @@
+[server]
+# Headless: no browser auto-open and no first-run prompt, so `make all` never blocks on input.
+headless = true
+runOnSave = false
+
+[browser]
+gatherUsageStats = false
+
+[theme]
+base = "light"
+primaryColor = "#0F766E"
+font = "sans serif"

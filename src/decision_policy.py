@@ -8,15 +8,19 @@ guardrail breach) are enforced in code, not in a prompt.
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field
 
 from src.config import get_settings
 
+if TYPE_CHECKING:
+    from src.stats_engine import AnalysisResult
+
 GuardrailStatus = Literal["pass", "warn", "breach"]
 Direction = Literal["increase_is_bad", "decrease_is_bad"]
+Decision = Literal["ship", "iterate", "rollback"]
 
 
 class _Strict(BaseModel):
@@ -68,3 +72,77 @@ def classify_guardrail(
     if significant_harm or harm >= tolerance:
         return "warn"
     return "pass"
+
+
+class PolicyVerdict(_Strict):
+    """What the evidence allows. The AI agent must choose a decision from `allowed`."""
+
+    recommended: Decision
+    allowed: list[Decision]
+    blocked: list[Decision]
+    rule: str
+    reasons: list[str]
+    srm_passed: bool
+    primary_metric: str
+    primary_estimator: str
+    primary_effect: Literal["positive", "negative", "inconclusive"]
+    guardrail_breaches: list[str]
+    guardrail_warnings: list[str]
+
+
+ALL_DECISIONS: tuple[Decision, ...] = ("ship", "iterate", "rollback")
+
+
+def evaluate_policy(result: AnalysisResult, policy: DecisionPolicy) -> PolicyVerdict:
+    """Apply the hard rules, in priority order. Reasons are deliberately free of numbers: the
+    numbers live in the evidence pack, where every one of them is backed by SQL."""
+    primary = result.get(policy.primary_metric.name, policy.primary_metric.estimator)
+    breaches = [g.metric for g in result.guardrails if g.guardrail_status == "breach"]
+    warnings = [g.metric for g in result.guardrails if g.guardrail_status == "warn"]
+    labels = {g.metric: g.label.lower() for g in result.guardrails}
+    if primary.significant:
+        effect = "positive" if primary.abs_diff > 0 else "negative"
+    else:
+        effect = "inconclusive"
+
+    if not result.srm.passed:
+        rule, recommended, allowed = "srm_failed", "iterate", ["iterate", "rollback"]
+        reasons = [
+            "Sample ratio mismatch: the observed split differs from the configured allocation, "
+            "so assignment or logging is broken and no metric can be trusted.",
+            "Fix the root cause and re-run the experiment before deciding.",
+        ]
+    elif breaches:
+        rule, recommended, allowed = "guardrail_breach", "rollback", ["rollback", "iterate"]
+        reasons = [
+            f"Guardrail breach on {', '.join(labels[m] for m in breaches)}: a statistically significant "
+            "degradation larger than the pre-registered tolerance."
+        ]
+    elif effect == "negative":
+        rule, recommended, allowed = "primary_negative", "rollback", ["rollback", "iterate"]
+        reasons = ["The primary metric is significantly worse in treatment."]
+    elif effect == "positive":
+        rule, recommended, allowed = "primary_positive", "ship", ["ship", "iterate"]
+        reasons = ["The primary metric improved significantly and no guardrail is breached."]
+        if warnings:
+            reasons.append(
+                f"Monitor after launch: {' and '.join(labels[m] for m in warnings)} moved the wrong way "
+                "but stayed within tolerance."
+            )
+    else:
+        rule, recommended, allowed = "primary_inconclusive", "iterate", ["iterate", "rollback"]
+        reasons = ["No significant effect on the primary metric: there is no evidence to ship."]
+
+    return PolicyVerdict(
+        recommended=recommended,
+        allowed=allowed,
+        blocked=[d for d in ALL_DECISIONS if d not in allowed],
+        rule=rule,
+        reasons=reasons,
+        srm_passed=result.srm.passed,
+        primary_metric=primary.metric,
+        primary_estimator=primary.estimator,
+        primary_effect=effect,
+        guardrail_breaches=breaches,
+        guardrail_warnings=warnings,
+    )

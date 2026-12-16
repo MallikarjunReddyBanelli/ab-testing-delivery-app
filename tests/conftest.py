@@ -59,6 +59,7 @@ class Scenario:
             "DUCKDB_PATH": str(self.duckdb_path),
             "REPORTS_DIR": str(self.reports_dir),
             "DO_NOT_TRACK": "1",
+            "LLM_PROVIDER": "offline",
         }
 
     def connect(self) -> duckdb.DuckDBPyConnection:
@@ -70,6 +71,9 @@ class Scenario:
 
     def stats(self) -> dict:
         return json.loads((self.reports_dir / "stats_results.json").read_text())
+
+    def readout(self) -> dict:
+        return json.loads((self.reports_dir / "decision_memo.json").read_text())
 
     def metric(self, name: str, estimator: str = "raw") -> dict:
         for m in self.stats()["metrics"]:
@@ -118,6 +122,7 @@ def build_scenario(name: str, root: Path) -> Scenario:
     scenario.duckdb_path.parent.mkdir(parents=True, exist_ok=True)
     run_dbt(scenario, "build")
     run_module(scenario, "src.stats_engine")
+    run_module(scenario, "src.ai_readout")
     return scenario
 
 
@@ -146,3 +151,31 @@ def healthy(scenarios: ScenarioCache) -> Scenario:
 
 def read_manifest(raw_dir: Path) -> dict:
     return json.loads((raw_dir / "_manifest.json").read_text())
+
+
+# --------------------------------------------------------------------------- AI eval summary
+
+_EVAL_RESULTS: list[tuple[str, str]] = []
+
+
+def pytest_runtest_logreport(report: pytest.TestReport) -> None:
+    if report.when == "call" and "test_ai_evals.py" in report.nodeid:
+        _EVAL_RESULTS.append((report.nodeid.split("::", 1)[1], report.outcome))
+
+
+def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
+    """Write a markdown table of AI eval outcomes to reports/ (gitignored) for the README."""
+    if not _EVAL_RESULTS:
+        return
+    out = REPO_ROOT / "reports" / "ai_eval_summary.md"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    passed = sum(1 for _, outcome in _EVAL_RESULTS if outcome == "passed")
+    lines = [
+        f"# AI eval summary: {passed}/{len(_EVAL_RESULTS)} passed",
+        "",
+        "| Eval | Outcome |",
+        "|---|---|",
+        *[f"| `{name}` | {outcome} |" for name, outcome in _EVAL_RESULTS],
+        "",
+    ]
+    out.write_text("\n".join(lines))

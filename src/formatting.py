@@ -67,3 +67,40 @@ def diff(unit: str, value: float) -> str:
     if unit == "mins":
         return mins(value, signed=True)
     return f"{value:+,.2f}"
+
+
+def share(value: float) -> str:
+    """A proportion shown without needless decimals: 0.95 -> '95%', 0.2032 -> '20.32%'."""
+    scaled = value * 100
+    return f"{scaled:.0f}%" if abs(scaled - round(scaled)) < 1e-9 else f"{scaled:.2f}%"
+
+
+def trimmed(value: float, decimals: int = 4) -> str:
+    """0.05 -> '0.05', 0.001 -> '0.001', 40.8412 -> '40.8412'."""
+    text = f"{value:.{decimals}f}".rstrip("0").rstrip(".")
+    return text or "0"
+
+
+def by_unit(unit: str, value: float) -> str:
+    """Render a value for any evidence-pack unit."""
+    renderers = {
+        "rate": rate,
+        "pp": pp,
+        "pct": pct,
+        "share": share,
+        "usd": usd,
+        "usd_diff": lambda v: usd(v, signed=True),
+        "mins": mins,
+        "mins_diff": lambda v: mins(v, signed=True),
+        "count": count,
+        "p_value": p_value,
+        "days": lambda v: f"{round(v)} days",
+        "number": trimmed,
+    }
+    return renderers[unit](value)
+
+
+def p_text(value: float) -> str:
+    """'p = 0.0123', or 'p < 0.0001' for tiny p-values."""
+    shown = p_value(value)
+    return f"p < {shown[1:]}" if shown.startswith("<") else f"p = {shown}"

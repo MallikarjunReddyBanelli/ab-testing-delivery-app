@@ -18,7 +18,7 @@ statsmodels==0.15.0
 pydantic==2.14.4
 anthropic==2.22.0
 openai==3.71.0
-httpx==0.29.0
+httpx2==2.18.1  # same client the anthropic and openai SDKs use (Ollama + contract tests)
 
 # App + config
 streamlit==1.68.0

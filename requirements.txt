@@ -16,7 +16,6 @@ anthropic==2.22.0
 anyio==4.16.0
     # via
     #   anthropic
-    #   httpx
     #   httpx2
     #   openai
     #   starlette
@@ -28,10 +27,7 @@ attrs==26.1.0
 babel==2.19.0
     # via agate
 certifi==2026.11.20
-    # via
-    #   httpcore
-    #   httpx
-    #   requests
+    # via requests
 charset-normalizer==3.5.3
     # via requests
 click==8.5.1
@@ -81,17 +77,13 @@ formulaic==1.2.2
     # via statsmodels
 h11==0.16.0
     # via
-    #   httpcore
     #   httpcore2
     #   uvicorn
-httpcore==1.0.9
-    # via httpx
 httpcore2==2.18.1 ; sys_platform != 'emscripten'
     # via httpx2
-httpx==0.29.0
-    # via -r requirements.in
 httpx2==2.18.1
     # via
+    #   -r requirements.in
     #   anthropic
     #   openai
 httpx2-jsfetch==1.0 ; sys_platform == 'emscripten'
@@ -99,7 +91,6 @@ httpx2-jsfetch==1.0 ; sys_platform == 'emscripten'
 idna==3.22
     # via
     #   anyio
-    #   httpx
     #   httpx2
     #   requests
 importlib-metadata==10.2.0

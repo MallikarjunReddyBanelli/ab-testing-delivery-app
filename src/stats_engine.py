@@ -525,9 +525,25 @@ def persist(result: AnalysisResult, con: duckdb.DuckDBPyConnection, reports_dir:
     srm.insert(0, "experiment_id", result.experiment_id)
     balance = pd.DataFrame([b.model_dump() for b in result.balance])
     balance.insert(0, "experiment_id", result.experiment_id)
+    start, end = pd.Timestamp(result.start_at), pd.Timestamp(result.end_at)
+    run_config = pd.DataFrame(
+        [
+            {
+                "experiment_id": result.experiment_id,
+                "alpha": result.alpha,
+                "ci_level": 1 - result.alpha,
+                "power": result.power,
+                "srm_p_value_threshold": result.srm_threshold,
+                "experiment_days": (end - start).days,
+                "pre_period_days": result.pre_period_days,
+                "users_analyzed": result.users_analyzed,
+            }
+        ]
+    )
     write_table(con, "analysis", "experiment_results", metrics)
     write_table(con, "analysis", "srm_checks", srm)
     write_table(con, "analysis", "balance_checks", balance)
+    write_table(con, "analysis", "run_config", run_config)
     reports_dir.mkdir(parents=True, exist_ok=True)
     out = reports_dir / "stats_results.json"
     out.write_text(result.model_dump_json(indent=2) + "\n")
