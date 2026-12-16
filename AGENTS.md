@@ -9,6 +9,7 @@ Instructions for AI coding agents (and humans) working in this repository.
 | Install (Python 3.12, pinned lock) | `make setup` |
 | Generate raw data + load seeds | `make seed` (knobs: `SRM=1`, `CANCEL_SPIKE=1`, `CONVERSION_LIFT_PP=0`, `SEED`, `USERS`) |
 | Build the warehouse + data tests | `make transform` |
+| Statistics (writes `reports/` + `analysis.*`) | `make analyze` |
 | Data tests + unit/integration tests | `make test` |
 | Lint / format | `make lint` / `make format` |
 | Re-pin dependencies | edit `requirements.in`, then `make lock` |
@@ -20,8 +21,13 @@ Run dbt through `make`, or export `DUCKDB_PATH` and `RAW_DATA_DIR` and pass
 
 - `pipelines/generate_events.py`: deterministic raw event generator. It also writes
   `_manifest.json`, the ground-truth count of every injected edge case.
-- `dbt/`: `staging` (dedupe, cast, normalise) feeds the rest of the warehouse. Seeds in
-  `dbt/seeds/` are the single source of truth for the experiment window and allocation.
+- `dbt/`: `staging` (dedupe, cast, normalise) -> `intermediate` (assignment, attribution,
+  delivery outcomes, CUPED covariates) -> `marts` (star schema + `mart_experiment_summary` +
+  `mart_data_quality_audit`). Seeds in `dbt/seeds/` are the single source of truth for the
+  experiment window and allocation.
+- `src/stats_engine.py`: pure estimator functions plus an orchestrator that reads
+  `marts.fct_experiment_user_metrics` and writes `reports/stats_results.json` and the
+  `analysis` schema. `config/decision_policy.yml` holds alpha, SRM threshold and guardrails.
 - `tests/`: pytest. `conftest.py` builds each scenario warehouse from scratch in a temp dir.
 
 ## Rules
@@ -38,4 +44,8 @@ Run dbt through `make`, or export `DUCKDB_PATH` and `RAW_DATA_DIR` and pass
    (star schema), `mart_` (reporting rollups). Every model gets a YAML entry with column tests.
    No dbt packages: generic tests live in `dbt/macros/`.
 5. **Pin everything.** Add direct dependencies to `requirements.in` with `==`, then `make lock`.
-6. **Verify before claiming.** A change is done when `make transform` and `make test` pass.
+6. **Statistics:** every estimator must have a test against an independent reference
+   (statsmodels / SciPy / cluster-robust OLS) and stay calibrated in the A/A simulation tests.
+   Inference happens at the randomisation unit (user); order-level ratios use the delta method.
+7. **Verify before claiming.** A change is done when `make transform`, `make analyze` and
+   `make test` pass.

@@ -23,7 +23,7 @@ DBT_FLAGS := --project-dir dbt --profiles-dir dbt
 GEN_FLAGS := --seed $(SEED) --users $(USERS) --conversion-lift-pp $(CONVERSION_LIFT_PP) \
              $(if $(filter 1 true,$(SRM)),--srm) $(if $(filter 1 true,$(CANCEL_SPIKE)),--cancel-spike)
 
-.PHONY: help setup lock seed transform test lint format clean
+.PHONY: help setup lock seed transform analyze test lint format clean
 
 help: ## list targets
 	@grep -E '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) | \
@@ -49,6 +49,9 @@ seed: setup ## generate deterministic raw event logs and load the dbt seed table
 transform: setup ## dbt build: staging -> intermediate -> marts, with every data test
 	@mkdir -p "$(dir $(DUCKDB_PATH))"
 	$(DBT) build $(DBT_FLAGS)
+
+analyze: setup ## statistics engine -> reports/stats_results.json + analysis.* tables
+	$(BIN)/python -m src.stats_engine
 
 test: setup ## dbt data tests on the warehouse, then the pytest suite
 	$(DBT) test $(DBT_FLAGS)

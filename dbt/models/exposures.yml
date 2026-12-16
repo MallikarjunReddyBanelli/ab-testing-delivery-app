@@ -1,0 +1,31 @@
+version: 2
+
+exposures:
+  - name: experiment_readout_dashboard
+    label: Experiment readout dashboard
+    type: dashboard
+    maturity: high
+    url: http://localhost:8501
+    description: >
+      Streamlit app (app/dashboard.py): variant funnel, raw vs CUPED confidence intervals,
+      guardrail trade-offs, SRM health, data-quality audit and the AI decision memo.
+    depends_on:
+      - ref('mart_experiment_summary')
+      - ref('fct_experiment_user_metrics')
+      - ref('mart_data_quality_audit')
+    owner:
+      name: Mallikarjun Reddy Banelli
+
+  - name: ai_decision_memo
+    label: AI decision memo
+    type: application
+    maturity: high
+    description: >
+      src/stats_engine.py reads the user-level fact, and src/ai_readout.py turns the verified
+      summary plus statistics into a schema-validated ship / iterate / rollback memo whose
+      every number is backed by a SQL query against these models.
+    depends_on:
+      - ref('mart_experiment_summary')
+      - ref('fct_experiment_user_metrics')
+    owner:
+      name: Mallikarjun Reddy Banelli

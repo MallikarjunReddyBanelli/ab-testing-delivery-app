@@ -249,7 +249,7 @@ def generate(cfg: ScenarioConfig, out_dir: Path, experiment: Experiment | None =
     for name, (versions, weights) in APP_VERSIONS.items():
         mask = platform == name
         app_version[mask] = rng_users.choice(versions, size=int(mask.sum()), p=weights)
-    propensity = rng_users.gamma(shape=0.8, scale=2.0, size=n_all)  # latent orders per 30 days
+    propensity = rng_users.gamma(shape=0.5, scale=3.2, size=n_all)  # latent orders per 30 days
     is_treatment = _hash_buckets(user_id, exp.experiment_id) < exp.treatment_allocation
     in_experiment = np.arange(n_all) < n
     arrival = rng_users.beta(1.0, 1.6, size=n_all)
@@ -334,7 +334,7 @@ def generate(cfg: ScenarioConfig, out_dir: Path, experiment: Experiment | None =
 
     # ---- experiment-period orders
     prop_n = propensity[:n]
-    base = 1.0 - np.exp(-(0.10 + 0.32 * prop_n))
+    base = 1.0 - np.exp(-(0.05 + 0.45 * prop_n))
     base += np.select([platform[:n] == "web", platform[:n] == "ios"], [-0.04, 0.015], 0.0)
     p_convert = np.clip(base + is_treatment[:n] * cfg.conversion_lift_pp / 100.0, 0.001, 0.999)
     converted = rng_orders.random(n) < p_convert

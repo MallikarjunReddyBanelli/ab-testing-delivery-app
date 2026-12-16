@@ -1,0 +1,40 @@
+# Pre-registered decision policy for the experiment readout.
+#
+# The statistics engine evaluates every guardrail with these thresholds, and
+# src/decision_policy.py turns the results into the set of decisions the AI agent is allowed
+# to make. The LLM can choose between allowed decisions; it can never override a hard rule.
+version: 1
+
+alpha: 0.05      # two-sided significance level for every comparison
+power: 0.80      # used for the minimum detectable effect (MDE) readout
+
+srm:
+  # Sample ratio mismatch fails below this chi-square p-value. A strict threshold because
+  # SRM checks run on every experiment and a failure invalidates the whole readout.
+  p_value_threshold: 0.001
+
+primary_metric:
+  name: conversion_rate
+  # Pre-registered decision estimate. CUPED is unbiased and has lower variance than the raw
+  # difference, so it is the estimate the decision rests on; the raw estimate is reported too.
+  estimator: cuped
+
+guardrails:
+  # breach = statistically significant degradation of at least `tolerance`  -> blocks shipping
+  # warn   = significant but smaller degradation, or a non-significant one of at least `tolerance`
+  # pass   = everything else
+  order_cancel_rate:
+    label: Order cancellation rate
+    direction: increase_is_bad
+    tolerance: 0.005   # +0.5 percentage points
+    unit: rate
+  avg_delivery_duration_mins:
+    label: Average delivery time
+    direction: increase_is_bad
+    tolerance: 2.0     # +2 minutes
+    unit: mins
+  late_delivery_rate:
+    label: Late delivery rate (past the promised ETA)
+    direction: increase_is_bad
+    tolerance: 0.02    # +2 percentage points
+    unit: rate

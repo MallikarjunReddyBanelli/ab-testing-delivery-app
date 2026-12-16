@@ -68,6 +68,15 @@ class Scenario:
         with self.connect() as con:
             return con.execute(sql).fetchone()[0]
 
+    def stats(self) -> dict:
+        return json.loads((self.reports_dir / "stats_results.json").read_text())
+
+    def metric(self, name: str, estimator: str = "raw") -> dict:
+        for m in self.stats()["metrics"]:
+            if m["metric"] == name and m["estimator"] == estimator:
+                return m
+        raise KeyError(f"{name}/{estimator}")
+
 
 def run_dbt(scenario: Scenario, *args: str) -> subprocess.CompletedProcess:
     cmd = [
@@ -88,11 +97,27 @@ def run_dbt(scenario: Scenario, *args: str) -> subprocess.CompletedProcess:
     return result
 
 
+def run_module(scenario: Scenario, module: str, *args: str) -> subprocess.CompletedProcess:
+    """Run a project CLI (e.g. `src.stats_engine`) against the scenario's warehouse."""
+    result = subprocess.run(
+        [sys.executable, "-m", module, *args],
+        cwd=REPO_ROOT,
+        env=scenario.env(),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if result.returncode != 0:
+        raise AssertionError(f"{module} failed:\n{result.stdout[-2000:]}\n{result.stderr[-4000:]}")
+    return result
+
+
 def build_scenario(name: str, root: Path) -> Scenario:
     scenario = Scenario(name=name, root=root, config=SCENARIOS[name])
     scenario.manifest = generate(scenario.config, scenario.raw_dir)
     scenario.duckdb_path.parent.mkdir(parents=True, exist_ok=True)
     run_dbt(scenario, "build")
+    run_module(scenario, "src.stats_engine")
     return scenario
 
 
