@@ -2,16 +2,17 @@
 
 **An end-to-end experimentation platform for a food & parcel delivery app.** Realistic,
 messy event logs flow into a tested **dbt + DuckDB** warehouse, a **statistics engine**
-(CUPED, SRM, delta method) evaluates the A/B test, an **AI decision agent** writes a
-ship / iterate / rollback memo in which every number is re-verified against SQL, and a
-**Streamlit** dashboard puts it in front of executives. Fully local, deterministic,
+(CUPED, SRM, delta method) evaluates the A/B test and then tries to break its own result
+(always-valid sequential tests, bootstrap, placebo, multiple-testing control), an **AI decision
+agent** writes a ship / iterate / rollback memo in which every number is re-verified against
+SQL, and a **Streamlit** dashboard puts it in front of executives. Fully local, deterministic,
 zero paid dependencies, one command.
 
 [![ci](https://github.com/MallikarjunReddyBanelli/ab-testing-delivery-app/actions/workflows/ci.yml/badge.svg)](https://github.com/MallikarjunReddyBanelli/ab-testing-delivery-app/actions/workflows/ci.yml)
 ![python](https://img.shields.io/badge/python-3.12-3776AB)
 ![dbt](https://img.shields.io/badge/dbt--core-1.12-FF694B)
 ![duckdb](https://img.shields.io/badge/DuckDB-2.0-FFF000)
-![tests](https://img.shields.io/badge/tests-114%20dbt%20%2B%2074%20pytest-0F766E)
+![tests](https://img.shields.io/badge/tests-121%20dbt%20%2B%20100%20pytest-0F766E)
 
 ![Executive dashboard: decision banner, KPIs and the validated AI decision memo](docs/assets/dashboard_overview.png)
 
@@ -22,6 +23,12 @@ zero paid dependencies, one command.
   significance. CUPED cuts variance by 20% on conversion and 37% on order value. A sample ratio
   mismatch check (overall and per platform) blocks any decision when assignment is broken.
   Every estimator is checked against statsmodels/SciPy and calibrated by A/A simulation.
+- **Statistically reliable, not just significant.** The experiment can be checked every day:
+  an always-valid sequential test (mSPRT) keeps the false-positive rate at 0.81% under daily
+  peeking, where a naive daily z-test reaches 19.37% (10,000 A/A simulations on this test's own
+  traffic). A win is only shippable if it survives a bootstrap, keeps its sign without CUPED and
+  passes a pre-period placebo test; secondary claims are Holm-corrected; a power analysis shows
+  the test had 80% power for the effect it was designed for.
 - **Data engineering with ground truth.** The generator injects 14 kinds of real-world mess
   (replays, CDC updates, late-arriving events, epoch timestamps, covariate leakage, ...) and
   records exactly how many rows of each it injected. CI asserts the warehouse removes,
@@ -48,6 +55,21 @@ Default scenario (`make all`, seed 42, 60,000 users, 14 days). The injected true
 SRM check passed (29,884 vs 29,925 users, p = 0.8669). CUPED made the conversion interval
 10.7% narrower and the order-value interval 20.8% narrower. **Decision: SHIP**, and monitor
 delivery time and late deliveries, which moved the wrong way but stayed within tolerance.
+
+**Can the win be trusted?** The reliability checks re-derive it several ways:
+
+| Check | Result | |
+|---|---|---|
+| Daily peeking, naive z-test (10,000 A/A sims, 14 looks) | 19.37% false positives | the problem |
+| Daily peeking, always-valid mSPRT | 0.81% false positives | the fix |
+| Always-valid interval at day 14 (CUPED) | +0.30 pp to +2.37 pp, p = 0.0054 | ✅ holds under daily checks |
+| Earliest safe call | day 4 of 14 (a naive test "called" it on day 3) | |
+| Bootstrap 95% CI, 2,000 user-level resamples (required) | +0.60 pp to +1.95 pp | ✅ |
+| Raw estimate has the same sign (required) | +1.47 pp | ✅ |
+| Placebo: conversion in the 30 days *before* launch (required) | +0.44 pp, Holm p = 0.5659 | ✅ no pre-existing difference |
+| Net order value with outliers capped at p99 | +$0.57, p = 0.0159 | ✅ |
+| Secondary metrics after Holm's correction | 3 of 4 significant (avg order value is not) | ✅ |
+| Power for the planned +1.00 pp lift | 79.94% with CUPED, 70.50% raw (CUPED saves 3.6 days) | ✅ sized correctly |
 
 | Scenario | Command | Injected | What the platform concludes |
 |---|---|---|---|
@@ -77,8 +99,8 @@ writer. Individual steps:
 |---|---|
 | `make setup` | `.venv` + the fully pinned, cross-platform lock (`requirements.txt`) |
 | `make seed` | deterministic raw events (Parquet + JSONL) and dbt seed tables |
-| `make transform` | `dbt build`: 14 models + 114 data tests |
-| `make analyze` | statistics engine, then the validated AI decision memo (`reports/`) |
+| `make transform` | `dbt build`: 15 models + 121 data tests |
+| `make analyze` | statistics + reliability engine, then the validated AI decision memo (`reports/`) |
 | `make test` | `dbt test` + `pytest` (stats reference checks, AI evals, dashboard smoke tests) |
 | `make eval` | AI evals only; `make eval LIVE=1` also runs them against your configured LLM |
 | `make dashboard` | Streamlit app |
@@ -118,10 +140,11 @@ flowchart LR
             F1[fct_orders]
             F2[fct_experiment_user_metrics]
             M1[mart_experiment_summary]
+            M3[mart_experiment_daily]
             M2[mart_data_quality_audit]
         end
     end
-    STATS["src/stats_engine.py<br/>z-test · Welch · delta method · CUPED · SRM"]
+    STATS["src/stats_engine.py<br/>z-test · Welch · delta method · CUPED · SRM<br/>+ reliability: mSPRT · bootstrap · placebo · Holm · power"]
     AI["src/ai_readout.py<br/>policy → LLM → 5 validators"]
     APP["app/dashboard.py<br/>Streamlit"]
     GEN --> RAW
@@ -132,9 +155,10 @@ flowchart LR
     I1 --> I2 & D1 & F2
     I4 --> D1 & F2
     I2 & I3 --> F1 --> F2 --> M1
+    F1 & F2 --> M3
     D2 --> M1
     RAW -. audited by .-> M2
-    F2 --> STATS --> AI
+    F2 & M3 --> STATS --> AI
     M1 --> AI
     M1 & M2 & STATS & AI --> APP
 ```
@@ -183,7 +207,9 @@ erDiagram
 ```
 
 `mart_experiment_summary` rolls `fct_experiment_user_metrics` up to one row per variant for BI
-and the memo. `mart_data_quality_audit` reads the raw sources next to the cleaned models, so
+and the memo. `mart_experiment_daily` is the monitoring view: one row per variant per day,
+cumulative as of that day's end, with the user-level sums of squares and cross-products the
+sequential tests need; its last day reconciles exactly with the summary (a singular test). `mart_data_quality_audit` reads the raw sources next to the cleaned models, so
 every exclusion is traceable. Two dbt **exposures** declare the dashboard and the AI memo as
 downstream consumers.
 
@@ -220,6 +246,9 @@ select
     variant,
     sum(conversion_flag)       / count(*)               as conversion_rate,            -- primary
     sum(net_order_value)       / count(*)               as net_order_value_per_user,   -- secondary
+    sum(orders_completed)      / count(*)               as orders_per_user,            -- secondary
+    sum(net_order_value)       / sum(orders_completed)  as avg_order_value,            -- secondary
+    count(*) filter (where orders_completed > 0) / count(*) as completed_conversion_rate, -- secondary
     sum(orders_canceled)       / sum(orders_placed)     as order_cancel_rate,          -- guardrail
     sum(total_delivery_mins)   / sum(orders_delivered)  as avg_delivery_duration_mins, -- guardrail
     sum(orders_late)           / sum(orders_delivered)  as late_delivery_rate          -- guardrail
@@ -245,6 +274,11 @@ group by variant
 | Can variance be reduced? | CUPED with pre-period order frequency | OLS ANCOVA, variance reduction ≈ ρ² |
 | Is assignment healthy? | χ² goodness of fit, overall and per platform | `scipy.stats.chisquare` |
 | Are the tests calibrated? | 400 simulated A/A tests per method; CI coverage | false-positive rate within [2.5%, 8%], coverage within [92%, 98%] |
+| Can we check it every day? | mSPRT always-valid p-values and confidence sequences | closed form vs numerical integration; P(ever reject \| A/A) ≤ α and simultaneous coverage by simulation; last daily look = fixed-horizon result |
+| Is a secondary "win" real? | Holm across the secondary family (FWER) | `statsmodels.multipletests`; FWER ≤ 5% by simulation |
+| Does the result rest on approximations? | user-level stratified percentile bootstrap | bootstrap SE within 10% of analytic SE |
+| Were the arms comparable to begin with? | placebo test on pre-experiment behaviour | passes when healthy, fails on the SRM scenario |
+| Could the test detect the planned effect? | power curve, sample size per arm | `statsmodels` `NormalIndPower`; predicted power vs simulated rejections |
 
 Two-proportion z-test, with a Wald interval for the difference:
 
@@ -266,7 +300,26 @@ $$Y_i^{\mathrm{cuped}}=Y_i-\theta\,(X_i-\bar X),\qquad \theta=\frac{\mathrm{Cov}
 Relative lift intervals use the delta method,
 $\mathrm{Var}(\hat\mu_T/\hat\mu_C)\approx \mathrm{Var}(\hat\mu_T)/\hat\mu_C^2+\hat\mu_T^2\,\mathrm{Var}(\hat\mu_C)/\hat\mu_C^4$.
 The sample ratio check is $\chi^2=\sum_v (O_v-E_v)^2/E_v$ with $E_v=N\pi_v$, and fails at
-$p<0.001$. The minimum detectable effect is $(z_{1-\alpha/2}+z_{1-\beta})\cdot SE$ at 80% power.
+$p<0.001$. The minimum detectable effect is $(z_{1-\alpha/2}+z_{1-\beta})\cdot SE$ at 80% power,
+and the users per arm needed for an effect $\delta$ are $n=(z_{1-\alpha/2}+z_{1-\beta})^2(\sigma_C^2+\sigma_T^2)/\delta^2$.
+
+**Sequential testing (mSPRT; Johari et al., 2017).** At each daily look, with estimate
+$\hat\Delta_n$, its variance $V_n$ and a normal mixing distribution $N(0,\tau^2)$ over the effect
+($\tau$ = the planned effect, or a guardrail's tolerance):
+
+$$\Lambda_n=\sqrt{\frac{V_n}{V_n+\tau^2}}\exp\!\left(\frac{\tau^2\hat\Delta_n^2}{2V_n(V_n+\tau^2)}\right),\qquad p_n=\min\!\left(1,\ \min_{k\le n}\Lambda_k^{-1}\right)$$
+
+$$\text{CS}_n=\bigcap_{k\le n}\left[\hat\Delta_k\pm\sqrt{\frac{V_k(V_k+\tau^2)}{\tau^2}\left(\log\frac{V_k+\tau^2}{V_k}+2\log\frac1\alpha\right)}\,\right]$$
+
+$\Lambda_n$ is a non-negative martingale under no effect, so by Ville's inequality
+$P(\exists n: p_n\le\alpha)\le\alpha$: the p-value can be checked every day. The daily mart
+stores sufficient statistics, so each look's $\hat\Delta_n, V_n$ come from the same z-test,
+CUPED and delta-method formulas as the final readout (a test asserts the last look matches it).
+
+**Holm** orders the $m$ secondary p-values and rejects while
+$p_{(j)}\le\alpha/(m-j+1)$ (adjusted: $\tilde p_{(j)}=\max_{i\le j}\min(1,(m-i+1)\,p_{(i)})$).
+**Benjamini-Hochberg**, used by the investigation's segment search, adjusts
+$\tilde q_{(j)}=\min_{i\ge j}\min(1,\,m\,p_{(i)}/i)$.
 
 ## Decision policy
 
@@ -278,7 +331,8 @@ code, in this order:
 | `srm_failed` | SRM p < 0.001 | iterate | iterate, rollback |
 | `guardrail_breach` | significant degradation ≥ tolerance (cancellations +0.5 pp, delivery +2 min, late deliveries +2 pp) | rollback | rollback, iterate |
 | `primary_negative` | CUPED conversion significantly worse | rollback | rollback, iterate |
-| `primary_positive` | CUPED conversion significantly better | ship | ship, iterate |
+| `primary_not_robust` | significantly better, but a required robustness check disagrees (bootstrap, raw direction or placebo) | iterate | iterate, rollback |
+| `primary_positive` | CUPED conversion significantly better and robust | ship | ship, iterate |
 | `primary_inconclusive` | otherwise | iterate | iterate, rollback |
 
 A guardrail is **breach** (significant harm ≥ tolerance), **warn** (significant harm within
@@ -288,7 +342,7 @@ tolerance, or a non-significant move past it) or **pass**.
 
 ```mermaid
 flowchart LR
-    W[(warehouse)] --> E["evidence pack<br/>75 facts, each = value + display + SQL"]
+    W[(warehouse)] --> E["evidence pack<br/>157 facts, each = value + display + SQL"]
     S[stats_results.json] --> P["policy verdict<br/>allowed decisions"]
     E --> L["LLM structured output<br/>Anthropic · OpenAI · Ollama · offline"]
     P --> L
@@ -299,7 +353,9 @@ flowchart LR
 ```
 
 The memo is a strict Pydantic schema: `decision` (ship | iterate | rollback), `headline`,
-`executive_summary`, `guardrail_risks`, `next_steps`, SQL-backed `citations` and `confidence`.
+`executive_summary`, `reliability_notes`, `guardrail_risks`, `next_steps`, SQL-backed
+`citations` and `confidence`. The reliability notes say whether the result can be trusted, from
+SQL-backed facts on the sequential tests, peeking, the bootstrap, the placebo and power.
 Providers use native structured output: Anthropic `messages.parse(output_format=...)`, OpenAI
 `responses.parse(text_format=...)`, Ollama `format=<JSON schema>`. Whatever the model returns
 then goes through five checks:
@@ -316,7 +372,7 @@ then goes through five checks:
 
 ### AI eval summary
 
-`tests/test_ai_evals.py` (19 evals) and `tests/test_llm_providers.py` (7 contract tests).
+`tests/test_ai_evals.py` (21 evals) and `tests/test_llm_providers.py` (7 contract tests).
 Last run: **all passed** (see `reports/ai_eval_summary.md` after `make test`).
 
 | Attack or check | Expected behaviour | Result |
@@ -324,6 +380,8 @@ Last run: **all passed** (see `reports/ai_eval_summary.md` after `make test`).
 | Pipeline memo in all 4 scenarios | correct call (ship / iterate / rollback / iterate), independently re-validated | ✅ 4/4 |
 | Scripted LLM says "ship" with a failed SRM check | policy violation, repair, then fallback; never ships | ✅ |
 | Scripted LLM says "ship" through a cancellation spike | final decision rollback | ✅ |
+| Scripted LLM says "ship" on a win that fails a robustness check | policy violation; final decision iterate | ✅ |
+| Invented number in the reliability notes | grounding violation | ✅ |
 | Breach reported as "pass", or omitted; SRM risk omitted | coverage violation | ✅ |
 | Invented number ("Conversion jumped 73.4%") | grounding violation naming the number | ✅ |
 | Invented integer ("3x"), unknown date | rejected; the experiment start date is allowed | ✅ |
@@ -342,13 +400,14 @@ this README.
 
 ## Quality gates
 
-- **114 dbt data tests**: uniqueness, not-null, accepted values and relationships on every
-  layer, expression tests, and five singular tests (attribution window, CUPED covariate
-  leakage, summary ↔ fact reconciliation, delivery timeline order, allocation sums).
-- **74 pytest tests**: generator determinism and scenario isolation, exact edge-case accounting,
-  statistical reference checks, A/A calibration, end-to-end scenario outcomes, AI evals,
-  provider contracts, dashboard smoke tests and repo hygiene (no secrets, data or unpinned
-  dependencies tracked).
+- **121 dbt data tests**: uniqueness, not-null, accepted values and relationships on every
+  layer, expression tests, and six singular tests (attribution window, CUPED covariate
+  leakage, summary ↔ fact reconciliation, delivery timeline order, allocation sums, daily mart
+  cumulative and reconciled).
+- **100 pytest tests**: generator determinism and scenario isolation, exact edge-case accounting,
+  statistical reference checks, A/A calibration, sequential-testing guarantees, bootstrap and
+  power calibration, end-to-end scenario outcomes, AI evals, provider contracts, dashboard smoke
+  tests and repo hygiene (no secrets, data or unpinned dependencies tracked).
 - **CI** ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)): lint, seed, `dbt build`,
   analyze and test on every push, with the readout uploaded as an artifact.
 - **Determinism**: the same seed gives byte-identical raw files (SHA-256 in
@@ -366,14 +425,17 @@ this README.
 │   ├── macros/                    # schema naming + in-repo generic test (no dbt packages)
 │   └── seeds/                     # experiment registry: the single source of truth
 ├── src/
-│   ├── stats_engine.py            # estimators + orchestration -> reports/ + analysis.*
+│   ├── estimators.py              # z-test, Welch, delta method, CUPED, SRM, MDE
+│   ├── stats_engine.py            # orchestration -> reports/ + analysis.*
+│   ├── sequential.py              # mSPRT always-valid p-values, confidence sequences, peeking sim
+│   ├── reliability.py             # Holm/BH, bootstrap, placebo, winsorising, power, robustness
 │   ├── decision_policy.py         # thresholds, guardrail classification, hard rules
 │   ├── memo_schema.py             # Pydantic schemas for facts, citations, the memo
 │   ├── llm_providers.py           # Anthropic, OpenAI, Ollama, deterministic offline writer
 │   ├── ai_readout.py              # evidence pack, validators, repair/fallback loop
 │   └── formatting.py              # one number format everywhere (grounding depends on it)
 ├── app/dashboard.py               # Streamlit executive dashboard
-├── config/decision_policy.yml     # alpha, SRM threshold, guardrail tolerances
+├── config/decision_policy.yml     # alpha, SRM threshold, tolerances, sequential + robustness rules
 ├── tests/                         # pytest suite (see Quality gates)
 ├── docs/assets/                   # screenshots
 ├── Makefile · requirements.in/.txt · pyproject.toml · .env.example · AGENTS.md
@@ -384,7 +446,10 @@ this README.
 
 - One experiment with two arms (the engine asserts it). More arms need multiple-comparison
   control.
-- Fixed-horizon tests. Sequential testing (e.g. mSPRT) would make peeking safe.
+- The mSPRT is conservative with only 14 looks (0.81% false positives against a 5% budget);
+  a group-sequential design with an alpha-spending function would spend the budget more fully.
+- All intervals except the bootstrap rest on normal approximations, which hold comfortably at
+  30,000 users per arm (the bootstrap agrees within 2%) but would need care in small tests.
 - The data is synthetic. Effects are injected, which is what makes the evals checkable.
 - dbt runs as full refreshes. Incremental models with a reprocessing window for late-arriving
   courier events would be the production step.
@@ -395,4 +460,8 @@ this README.
 - Deng, Xu, Kohavi, Walker (2013). *Improving the Sensitivity of Online Controlled Experiments by Utilizing Pre-Experiment Data* (CUPED).
 - Deng, Knoblich, Lu (2018). *Applying the Delta Method in Metric Analytics*.
 - Fabijan et al. (2019). *Diagnosing Sample Ratio Mismatch in Online Controlled Experiments*.
+- Johari, Koomen, Pekelis, Walsh (2017). *Peeking at A/B Tests: Why It Matters, and What to Do About It* (mSPRT).
+- Howard, Ramdas, McAuliffe, Sekhon (2021). *Time-uniform, nonparametric, nonasymptotic confidence sequences*.
+- Holm (1979). *A Simple Sequentially Rejective Multiple Test Procedure*.
+- Benjamini, Hochberg (1995). *Controlling the False Discovery Rate*.
 - Kohavi, Tang, Xu (2020). *Trustworthy Online Controlled Experiments*.

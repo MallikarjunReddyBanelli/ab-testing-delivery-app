@@ -143,6 +143,39 @@ models:
           arguments:
             expression: "abs(observed_allocation - expected_allocation) < 0.25"
 
+  - name: mart_experiment_daily
+    description: >
+      Cumulative daily monitoring mart. One row per variant per experiment day, as of the end of
+      that day: users exposed so far and the outcomes of the orders they placed so far, plus the
+      user-level sufficient statistics (sums of squares and cross-products) the sequential tests
+      need. The last day reconciles exactly with mart_experiment_summary.
+    data_tests:
+      - expression_is_true:
+          arguments:
+            expression: >-
+              converted_users <= users
+              and orders_canceled <= orders_placed
+              and orders_delivered <= orders_placed - orders_canceled
+              and orders_late <= orders_delivered
+              and conversion_rate between 0 and 1
+    columns:
+      - name: variant_key
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_experiment_variants')
+                field: variant_key
+      - name: day_index
+        description: 1 = first day of the experiment; cumulative values are as of the end of it.
+        data_tests:
+          - not_null
+          - expression_is_true:
+              arguments:
+                expression: "day_index between 1 and 14"
+      - name: users
+        data_tests: [not_null]
+
   - name: mart_data_quality_audit
     description: >
       Pipeline health. One row per data-quality check with the number of rows the pipeline

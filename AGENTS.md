@@ -26,12 +26,15 @@ Run dbt through `make`, or export `DUCKDB_PATH` and `RAW_DATA_DIR` and pass
   `_manifest.json`, the ground-truth count of every injected edge case.
 - `dbt/`: `staging` (dedupe, cast, normalise) -> `intermediate` (assignment, attribution,
   delivery outcomes, CUPED covariates) -> `marts` (star schema, `mart_experiment_summary`,
-  `mart_data_quality_audit`). Seeds in `dbt/seeds/` are the single source of truth for the
+  `mart_experiment_daily` for sequential monitoring, `mart_data_quality_audit`). Seeds in `dbt/seeds/` are the single source of truth for the
   experiment window and allocation.
-- `src/stats_engine.py`: pure estimator functions plus an orchestrator that reads
-  `marts.fct_experiment_user_metrics` and writes `reports/stats_results.json` and the
-  `analysis` schema. `config/decision_policy.yml` holds alpha, the SRM threshold and the
-  guardrail tolerances.
+- `src/estimators.py`: pure two-sample estimators (z-test, Welch, delta method, CUPED, SRM).
+- `src/stats_engine.py`: the orchestrator. Reads `marts.fct_experiment_user_metrics` and
+  `marts.mart_experiment_daily`, writes `reports/stats_results.json` and the `analysis` schema.
+- `src/sequential.py` (mSPRT, confidence sequences, peeking simulation) and
+  `src/reliability.py` (Holm/BH, bootstrap, placebo, winsorising, power, robustness table).
+  `config/decision_policy.yml` holds alpha, the SRM threshold, the guardrail tolerances, the
+  sequential mixing scales and the robustness checks a win must pass to ship.
 - `src/decision_policy.py`: guardrail classification and the hard decision rules.
 - `src/ai_readout.py`, `src/llm_providers.py` and `src/memo_schema.py`: the evidence pack,
   providers, validators and the repair/fallback loop.
@@ -55,7 +58,10 @@ Run dbt through `make`, or export `DUCKDB_PATH` and `RAW_DATA_DIR` and pass
 5. **Statistics:** every estimator needs a test against an independent reference
    (statsmodels / SciPy / cluster-robust OLS) and must stay calibrated in the A/A simulation
    tests. Inference happens at the randomisation unit (user); order-level ratios use the delta
-   method.
+   method. Confirmatory secondary claims are Holm-corrected, exploratory segment searches are
+   BH-corrected, and guardrails are never corrected (that would hide harm). Anything checked
+   repeatedly over time must use always-valid inference (`src/sequential.py`), never a naive
+   p-value.
 6. **AI agent:** never weaken a validator or a hard rule to make a model pass. Every number
    in a memo must come from `src/formatting.py` via a fact in the evidence pack. A new fact
    needs SQL that returns exactly one value. A new failure mode gets an adversarial eval in

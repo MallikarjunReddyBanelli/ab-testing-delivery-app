@@ -8,9 +8,11 @@ exposures:
     url: http://localhost:8501
     description: >
       Streamlit app (app/dashboard.py): variant funnel, raw vs CUPED confidence intervals,
-      guardrail trade-offs, SRM health, data-quality audit and the AI decision memo.
+      guardrail trade-offs, sequential monitoring and robustness checks, SRM health,
+      data-quality audit and the AI decision memo.
     depends_on:
       - ref('mart_experiment_summary')
+      - ref('mart_experiment_daily')
       - ref('fct_experiment_user_metrics')
       - ref('mart_data_quality_audit')
     owner:
@@ -26,6 +28,7 @@ exposures:
       every number is backed by a SQL query against these models.
     depends_on:
       - ref('mart_experiment_summary')
+      - ref('mart_experiment_daily')
       - ref('fct_experiment_user_metrics')
     owner:
       name: Mallikarjun Reddy Banelli

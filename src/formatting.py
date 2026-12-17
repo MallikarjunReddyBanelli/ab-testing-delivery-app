@@ -55,6 +55,8 @@ def level(unit: str, value: float) -> str:
         return usd(value)
     if unit == "mins":
         return mins(value)
+    if unit == "number":
+        return f"{value:.3f}"
     return count(value)
 
 
@@ -66,6 +68,8 @@ def diff(unit: str, value: float) -> str:
         return usd(value, signed=True)
     if unit == "mins":
         return mins(value, signed=True)
+    if unit == "number":
+        return f"{value:+.3f}"
     return f"{value:+,.2f}"
 
 

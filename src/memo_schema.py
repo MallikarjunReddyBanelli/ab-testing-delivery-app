@@ -91,6 +91,13 @@ class DecisionMemo(BaseModel):
     guardrail_risks: list[GuardrailRisk] = Field(
         description="One entry per guardrail and one for the sample ratio mismatch check."
     )
+    reliability_notes: str = Field(
+        description=(
+            "Two or three sentences on whether the result can be trusted: robustness checks, "
+            "sequential (always-valid) monitoring, peeking risk, multiple-testing corrections "
+            "or power, with numbers copied from facts. Under 900 characters."
+        )
+    )
     next_steps: list[str] = Field(description="One to four concrete next steps.")
     citations: list[Citation] = Field(description="At least three facts backing the memo.")
     confidence: Literal["high", "medium", "low"]

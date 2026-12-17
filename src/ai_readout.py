@@ -53,9 +53,17 @@ LOG = logging.getLogger("ai_readout")
 MAX_HEADLINE_CHARS = 160
 MAX_SUMMARY_CHARS = 1_200
 MAX_CLAIM_CHARS = 300
+MAX_RELIABILITY_CHARS = 900
 MIN_CITATIONS = 3
 MAX_NEXT_STEPS = 4
-DIFF_UNIT = {"rate": "pp", "usd": "usd_diff", "mins": "mins_diff", "count": "number"}
+DIFF_UNIT = {
+    "rate": "pp",
+    "usd": "usd_diff",
+    "mins": "mins_diff",
+    "count": "number",
+    "number": "number",
+}
+LEVEL_UNIT = {"rate": "rate", "usd": "usd", "mins": "mins", "count": "count", "number": "number"}
 PERCENT_UNITS = {"rate", "pp", "pct", "share"}
 QUALITY_CHECKS = (
     "late_arriving_courier_events",
@@ -63,7 +71,7 @@ QUALITY_CHECKS = (
     "crossover_users",
     "pre_history_leakage_rows",
 )
-SAFE_LITERAL = re.compile(r"^[A-Za-z0-9_:\-]+$")
+SAFE_LITERAL = re.compile(r"^[A-Za-z0-9_:\-. ]+$")
 NUMBER = re.compile(r"(?<![\w.])\d[\d,]*(?:\.\d+)?")
 ISO_DATE = re.compile(r"\b\d{4}-\d{2}-\d{2}\b")
 
@@ -82,6 +90,9 @@ Hard rules (a validator enforces every one of them; violations are rejected):
    the status given in `statuses`.
 5. Headline under 160 characters; executive summary under 1,200 characters; one to four next
    steps. Lead with the decision and the reason for it.
+6. `reliability_notes` (under 900 characters) says whether the result can be trusted, using the
+   reliability facts: the bootstrap interval, the pre-period placebo, the always-valid
+   (sequential) test, the peeking false-positive rates, Holm's correction or power.
 """
 
 
@@ -188,39 +199,17 @@ def build_evidence(con: duckdb.DuckDBPyConnection, stats: AnalysisResult) -> Evi
         f"select srm_p_value_threshold {cfg}",
     )
 
+    summary_metrics = {m.metric: m for m in stats.metrics if m.estimator == "raw"}
     for variant in (stats.control, stats.treatment):
         src = f"from marts.mart_experiment_summary where experiment_id = {exp} and variant = {_lit(variant)}"
         add(f"{variant}.users", f"Users in {variant}", "count", f"select users {src}")
-        add(
-            f"{variant}.conversion_rate",
-            f"Checkout conversion, {variant}",
-            "rate",
-            f"select conversion_rate {src}",
-        )
-        add(
-            f"{variant}.net_order_value_per_user",
-            f"Net order value per user, {variant}",
-            "usd",
-            f"select net_order_value_per_user {src}",
-        )
-        add(
-            f"{variant}.order_cancel_rate",
-            f"Order cancellation rate, {variant}",
-            "rate",
-            f"select order_cancel_rate {src}",
-        )
-        add(
-            f"{variant}.avg_delivery_duration_mins",
-            f"Average delivery time, {variant}",
-            "mins",
-            f"select avg_delivery_duration_mins {src}",
-        )
-        add(
-            f"{variant}.late_delivery_rate",
-            f"Late delivery rate, {variant}",
-            "rate",
-            f"select late_delivery_rate {src}",
-        )
+        for metric, m in summary_metrics.items():
+            add(
+                f"{variant}.{metric}",
+                f"{m.label}, {variant}",
+                LEVEL_UNIT[m.unit],
+                f"select {metric} {src}",
+            )
 
     srm = f"from analysis.srm_checks where experiment_id = {exp} and scope = 'overall'"
     add(
@@ -290,6 +279,15 @@ def build_evidence(con: duckdb.DuckDBPyConnection, stats: AnalysisResult) -> Evi
                 unit,
                 f"select guardrail_tolerance {src}",
             )
+        if m.p_value_adjusted is not None:
+            add(
+                f"{base}.p_value_adjusted",
+                f"{name}, p-value after Holm's correction across the secondary metrics",
+                "p_value",
+                f"select p_value_adjusted {src}",
+            )
+
+    add_reliability_facts(add, stats, exp)
 
     for check in QUALITY_CHECKS:
         add(
@@ -312,6 +310,181 @@ def build_evidence(con: duckdb.DuckDBPyConnection, stats: AnalysisResult) -> Evi
         end_date=stats.end_at[:10],
         facts=facts,
     )  # fmt: skip
+
+
+def add_reliability_facts(add, stats: AnalysisResult, exp: str) -> None:
+    """Facts from the reliability analysis: sequential tests, peeking, bootstrap, placebo, power."""
+    rel = stats.reliability
+    cfg = f"from analysis.run_config where experiment_id = {exp}"
+    primary = next(m for m in stats.metrics if m.role == "primary" and m.is_decision_estimator)
+    add(
+        "policy.planned_effect",
+        "Lift the test was designed to detect",
+        "pp",
+        f"select planned_effect {cfg}",
+    )
+    add(
+        "secondary.metrics",
+        "Secondary success metrics tested",
+        "count",
+        f"select secondary_metrics {cfg}",
+    )
+    add(
+        "secondary.significant_raw",
+        "Secondary metrics significant before correction",
+        "count",
+        f"select secondary_significant_raw {cfg}",
+    )
+    add(
+        "secondary.significant_holm",
+        "Secondary metrics significant after Holm's correction",
+        "count",
+        f"select secondary_significant_holm {cfg}",
+    )
+
+    for s in rel.sequential:
+        src = (
+            f"from analysis.sequential_summary where experiment_id = {exp} "
+            f"and metric = {_lit(s.metric)} and estimator = {_lit(s.estimator)}"
+        )
+        base = f"sequential.{s.metric}.{s.estimator}"
+        label = next(m.label for m in stats.metrics if m.metric == s.metric)
+        unit = DIFF_UNIT[next(m.unit for m in stats.metrics if m.metric == s.metric)]
+        add(
+            f"{base}.always_valid_p_value",
+            f"{label}, always-valid (mSPRT) p-value at the final look",
+            "p_value",
+            f"select final_always_valid_p_value {src}",
+        )
+        add(
+            f"{base}.cs_low",
+            f"{label}, always-valid 95% interval, lower bound",
+            unit,
+            f"select final_cs_low {src}",
+        )
+        add(
+            f"{base}.cs_high",
+            f"{label}, always-valid 95% interval, upper bound",
+            unit,
+            f"select final_cs_high {src}",
+        )
+        days = (
+            ("first_always_valid_significant_day", "first day the always-valid test rejects"),
+            ("first_naive_significant_day", "first day a naive daily z-test rejects"),
+            ("first_always_valid_breach_day", "first day the always-valid test shows a breach"),
+        )
+        for column, text in days:
+            if getattr(s, column) is not None:
+                add(f"{base}.{column}", f"{label}, {text}", "days", f"select {column} {src}")
+
+    peek = f"from analysis.peeking_simulation where experiment_id = {exp}"
+    add(
+        "peeking.simulations",
+        "A/A simulations of daily peeking",
+        "count",
+        f"select simulations {peek}",
+    )
+    add("peeking.looks", "Daily looks per simulated experiment", "count", f"select looks {peek}")
+    add(
+        "peeking.naive_fpr",
+        "False-positive rate of a naive z-test checked every day",
+        "rate",
+        f"select naive_peeking_fpr {peek}",
+    )
+    add(
+        "peeking.always_valid_fpr",
+        "False-positive rate of the always-valid test checked every day",
+        "rate",
+        f"select always_valid_fpr {peek}",
+    )
+    add(
+        "peeking.fixed_horizon_fpr",
+        "False-positive rate of a single test at the planned end",
+        "rate",
+        f"select fixed_horizon_fpr {peek}",
+    )
+
+    boot = (
+        f"from analysis.bootstrap_intervals where experiment_id = {exp} "
+        f"and metric = {_lit(primary.metric)} and estimator = {_lit(primary.estimator)}"
+    )
+    unit = DIFF_UNIT[primary.unit]
+    add(
+        "bootstrap.primary.ci_low",
+        f"{primary.label}, bootstrap 95% interval, lower bound",
+        unit,
+        f"select bootstrap_ci_low {boot}",
+    )
+    add(
+        "bootstrap.primary.ci_high",
+        f"{primary.label}, bootstrap 95% interval, upper bound",
+        unit,
+        f"select bootstrap_ci_high {boot}",
+    )
+
+    for check in rel.placebo:
+        src = f"from analysis.placebo_checks where experiment_id = {exp} and metric = {_lit(check.metric)}"
+        unit = "pp" if check.metric == "pre_period_conversion" else "usd_diff"
+        add(
+            f"placebo.{check.metric}.abs_diff",
+            f"Placebo: {check.label}, treatment minus control",
+            unit,
+            f"select abs_diff {src}",
+        )
+        add(
+            f"placebo.{check.metric}.p_value_adjusted",
+            f"Placebo: {check.label}, Holm-adjusted p-value",
+            "p_value",
+            f"select p_value_adjusted {src}",
+        )
+
+    wins = (
+        f"from analysis.robustness_checks where experiment_id = {exp} and check_name = 'winsorized'"
+    )
+    add(
+        "winsorized.net_order_value_per_user.abs_diff",
+        "Net order value per user with outliers capped, treatment minus control",
+        "usd_diff",
+        f"select estimate {wins}",
+    )
+    add(
+        "winsorized.net_order_value_per_user.p_value",
+        "Net order value per user with outliers capped, p-value",
+        "p_value",
+        f"select p_value {wins}",
+    )
+
+    power = f"from analysis.power_summary where experiment_id = {exp}"
+    add(
+        "power.cuped.power_at_planned_effect",
+        "Power to detect the planned lift (CUPED)",
+        "share",
+        f"select power_at_planned_effect_cuped {power}",
+    )
+    add(
+        "power.raw.power_at_planned_effect",
+        "Power to detect the planned lift (raw)",
+        "share",
+        f"select power_at_planned_effect_raw {power}",
+    )
+    add(
+        "power.cuped.users_per_arm",
+        "Users per arm to detect the planned lift (CUPED)",
+        "count",
+        f"select users_per_arm_planned_effect_cuped {power}",
+    )
+    add(
+        "power.raw.users_per_arm",
+        "Users per arm to detect the planned lift (raw)",
+        "count",
+        f"select users_per_arm_planned_effect_raw {power}",
+    )
+    add(
+        "power.cuped.days_needed",
+        "Days of traffic to detect the planned lift (CUPED)",
+        "days",
+        f"select days_planned_effect_cuped {power}",
+    )
 
 
 def expected_statuses(stats: AnalysisResult) -> dict[str, str]:
@@ -406,6 +579,12 @@ class MemoValidator:
             issue(
                 "schema", f"headline is {len(memo.headline)} characters (max {MAX_HEADLINE_CHARS})"
             )
+        if len(memo.reliability_notes) > MAX_RELIABILITY_CHARS:
+            issue(
+                "schema",
+                f"reliability_notes is {len(memo.reliability_notes)} characters "
+                f"(max {MAX_RELIABILITY_CHARS})",
+            )
         if len(memo.executive_summary) > MAX_SUMMARY_CHARS:
             issue(
                 "schema",
@@ -459,6 +638,7 @@ class MemoValidator:
         texts = {
             "headline": memo.headline,
             "executive_summary": memo.executive_summary,
+            "reliability_notes": memo.reliability_notes,
             **{f"guardrail_risks[{i}]": r.explanation for i, r in enumerate(memo.guardrail_risks)},
             **{f"next_steps[{i}]": s for i, s in enumerate(memo.next_steps)},
             **{f"citations[{i}].claim": c.claim for i, c in enumerate(memo.citations)},
@@ -598,6 +778,10 @@ def render_markdown(readout: Readout) -> str:
         "",
         memo.executive_summary,
         "",
+        "## Statistical reliability",
+        "",
+        memo.reliability_notes,
+        "",
         "## Guardrails and health checks",
         "",
         "| Check | Status | Severity | Detail |",
@@ -625,6 +809,12 @@ def render_markdown(readout: Readout) -> str:
         "",
         f"- Rule fired: `{readout.policy.rule}`; allowed decisions: "
         + ", ".join(f"`{d}`" for d in readout.policy.allowed),
+        "- Robustness checks required to ship: "
+        + (
+            "all agree"
+            if not readout.policy.robustness_failures
+            else "failed: " + ", ".join(f"`{c}`" for c in readout.policy.robustness_failures)
+        ),
         *[f"- {reason}" for reason in readout.policy.reasons],
         *[f"- Passed: {check}" for check in readout.checks_passed],
         "",

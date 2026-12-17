@@ -168,7 +168,7 @@ def write_offline_memo(request: ReadoutRequest) -> DecisionMemo:
 
     def p(fact_id: str) -> str:
         shown = d(fact_id)
-        return f"p {shown}" if shown.startswith("<") else f"p = {shown}"
+        return f"p < {shown[1:]}" if shown.startswith("<") else f"p = {shown}"
 
     pm, pe = verdict.primary_metric, verdict.primary_estimator
     key = f"{pm}.{pe}"
@@ -276,6 +276,23 @@ def write_offline_memo(request: ReadoutRequest) -> DecisionMemo:
             "Review session recordings and survey feedback to learn why the promise deters orders.",
         ]
         confidence = "high"
+    elif verdict.rule == "primary_not_robust":
+        failed = ", ".join(c.replace("_", " ") for c in verdict.robustness_failures)
+        headline = (
+            f"Iterate: checkout conversion rose {d(f'{key}.abs_diff')}, but the win fails a "
+            "pre-registered robustness check"
+        )
+        summary = (
+            f"Checkout conversion moved {primary}, which passes the pre-registered test, but the "
+            "policy only ships a win that survives every required robustness check, and this one "
+            f"fails: {failed}. The sample ratio check passed ({p('srm.p_value')}). A result that "
+            "depends on how it is measured is not ready to ship."
+        )
+        next_steps = [
+            "Do not ship yet: find out why the result depends on how it is measured.",
+            "Extend or re-run the experiment, then re-check the robustness table before deciding.",
+        ]
+        confidence = "low"
     elif verdict.rule == "primary_positive":
         vr = (
             d(f"{pm}.cuped.variance_reduction")
@@ -365,16 +382,143 @@ def write_offline_memo(request: ReadoutRequest) -> DecisionMemo:
             ),
         )
     )
+    notes, note_facts = reliability_notes(request, d, p)
+    cite += note_facts
     citations = [_citation(ev, fact_id) for fact_id in dict.fromkeys(cite)]
     return DecisionMemo(
         decision=verdict.recommended,
         headline=headline,
         executive_summary=summary,
         guardrail_risks=risks,
+        reliability_notes=notes,
         next_steps=next_steps,
         citations=citations,
         confidence=confidence,
     )
+
+
+def reliability_notes(request: ReadoutRequest, d, p) -> tuple[str, list[str]]:
+    """The memo's reliability paragraph for the rule that fired, and the facts it rests on."""
+    ev, verdict, stats = request.evidence, request.verdict, request.stats
+    pm, pe = verdict.primary_metric, verdict.primary_estimator
+    seq = f"sequential.{pm}.{pe}"
+    placebo = "placebo.pre_period_conversion"
+    facts: list[str] = []
+
+    def use(*fact_ids: str) -> None:
+        facts.extend(fact_ids)
+
+    peeking = (
+        f"a naive z-test checked every day raises false alarms in {d('peeking.naive_fpr')} of "
+        f"A/A simulations, the always-valid test in {d('peeking.always_valid_fpr')}"
+    )
+    use("peeking.naive_fpr", "peeking.always_valid_fpr")
+    placebo_clean = all(c.passed for c in stats.reliability.placebo)
+    placebo_text = f"{d(f'{placebo}.abs_diff')}, {p(f'{placebo}.p_value_adjusted')} Holm-adjusted"
+
+    if verdict.rule == "primary_positive":
+        first = f"{seq}.first_always_valid_significant_day"
+        early = f" and could have been called after {d(first)}" if ev.has(first) else ""
+        text = (
+            "The win is robust: the bootstrap interval of the CUPED estimate "
+            f"({d('bootstrap.primary.ci_low')} to {d('bootstrap.primary.ci_high')}) agrees, and "
+            f"the pre-period placebo finds no difference before launch ({placebo_text}). The "
+            f"always-valid sequential test also rejects ({p(f'{seq}.always_valid_p_value')}){early}, "
+            f"so the result holds even with daily checking; {peeking}. "
+            f"{d('secondary.significant_holm')} of {d('secondary.metrics')} secondary metrics stay "
+            "significant after Holm's correction."
+        )
+        use("bootstrap.primary.ci_low", "bootstrap.primary.ci_high", f"{placebo}.p_value_adjusted")
+        use(f"{seq}.always_valid_p_value", "secondary.significant_holm", "secondary.metrics")
+        if ev.has(first):
+            use(first)
+    elif verdict.rule == "primary_not_robust":
+        parts = []
+        failures = set(verdict.robustness_failures)
+        if "bootstrap" in failures:
+            parts.append(
+                "the bootstrap interval of the CUPED estimate "
+                f"({d('bootstrap.primary.ci_low')} to {d('bootstrap.primary.ci_high')}) does not "
+                "support it"
+            )
+            use("bootstrap.primary.ci_low", "bootstrap.primary.ci_high")
+        if "raw_direction" in failures:
+            parts.append(
+                f"the unadjusted difference ({d(f'{pm}.raw.abs_diff')}) points the other way"
+            )
+            use(f"{pm}.raw.abs_diff")
+        if "placebo" in failures:
+            parts.append(f"the arms already differed before the experiment ({placebo_text})")
+            use(f"{placebo}.abs_diff", f"{placebo}.p_value_adjusted")
+        if "sequential" in failures:
+            parts.append(
+                f"the always-valid test does not reject ({p(f'{seq}.always_valid_p_value')})"
+            )
+            use(f"{seq}.always_valid_p_value")
+        text = (
+            "The win does not survive the pre-registered robustness checks: "
+            + "; ".join(parts)
+            + f". For reference, {peeking}."
+        )
+    elif verdict.rule == "srm_failed":
+        if placebo_clean:
+            text = (
+                f"The pre-period placebo shows no difference ({placebo_text}), but users missing "
+                "from one arm still bias every metric, and no robustness check can repair a "
+                "broken assignment."
+            )
+        else:
+            text = (
+                "The pre-period placebo confirms the bias: the arms already differed before the "
+                f"experiment started ({placebo_text}), so the users who are missing were not "
+                "missing at random. No robustness check can repair a broken assignment."
+            )
+        use(f"{placebo}.abs_diff", f"{placebo}.p_value_adjusted")
+    elif verdict.rule == "guardrail_breach":
+        breach = verdict.guardrail_breaches[0]
+        seq_g = f"sequential.{breach}.raw"
+        day = f"{seq_g}.first_always_valid_breach_day"
+        flagged = (
+            f" and would have flagged it after {d(day)}, against a planned run of "
+            f"{d('experiment.duration_days')}"
+            if ev.has(day)
+            else ""
+        )
+        text = (
+            "The breach is not a monitoring artefact: the always-valid test, which stays valid "
+            f"under daily checks, confirms it ({p(f'{seq_g}.always_valid_p_value')}){flagged}. "
+            f"A sequential guardrail would have stopped the harm early; {peeking}. The pre-period "
+            f"placebo is {'clean' if placebo_clean else 'not clean'} ({placebo_text})."
+        )
+        use(f"{seq_g}.always_valid_p_value", f"{placebo}.p_value_adjusted")
+        if ev.has(day):
+            use(day, "experiment.duration_days")
+    elif verdict.rule == "primary_negative":
+        text = (
+            f"The drop holds under the always-valid test ({p(f'{seq}.always_valid_p_value')}) and "
+            f"the bootstrap ({d('bootstrap.primary.ci_low')} to {d('bootstrap.primary.ci_high')}); "
+            f"the pre-period placebo is {'clean' if placebo_clean else 'not clean'} ({placebo_text})."
+        )
+        use(f"{seq}.always_valid_p_value", "bootstrap.primary.ci_low", "bootstrap.primary.ci_high")
+    else:  # primary_inconclusive
+        naive_day = f"{seq}.first_naive_significant_day"
+        crossed = (
+            f" On this experiment a naive daily check crossed p < 0.05 after {d(naive_day)}: a "
+            "false alarm the always-valid test did not raise."
+            if ev.has(naive_day)
+            else ""
+        )
+        text = (
+            "The null result is informative, not underpowered: with CUPED the test had "
+            f"{d('power.cuped.power_at_planned_effect')} power to detect the planned "
+            f"{d('policy.planned_effect')} lift. The always-valid test agrees there is no effect "
+            f"({p(f'{seq}.always_valid_p_value')}); {peeking}.{crossed}"
+        )
+        use("power.cuped.power_at_planned_effect", "policy.planned_effect")
+        use(f"{seq}.always_valid_p_value")
+        if ev.has(naive_day):
+            use(naive_day)
+    return text, facts
 
 
 def _citation(ev: EvidencePack, fact_id: str) -> Citation:

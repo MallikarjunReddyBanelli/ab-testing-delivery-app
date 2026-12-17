@@ -5,12 +5,17 @@ unit) and compares treatment with control:
 
 * primary, checkout conversion: two-proportion z-test, 95% CIs on the absolute and relative
   lift, plus a CUPED estimate that uses pre-experiment order frequency to cut variance;
-* secondary, net order value per user: Welch's t-test, plus CUPED;
+* secondary success metrics (net order value per user, completed orders per user, average order
+  value, completed-order conversion): Welch / delta method, CUPED where it applies, and Holm's
+  correction across the family so a secondary "win" is not a multiple-testing artefact;
 * guardrails, cancellation rate / delivery time / late-delivery rate: ratio metrics whose
   unit of analysis (orders) differs from the unit of randomisation (users), so they use the
   delta method; a naive order-level test would understate the variance of clustered orders;
 * health checks: sample ratio mismatch (chi-square, overall and per platform), pre-period
-  covariate balance and the minimum detectable effect.
+  covariate balance and the minimum detectable effect;
+* reliability (src/reliability.py, src/sequential.py): always-valid sequential monitoring of
+  the daily mart, a peeking simulation, bootstrap intervals, a pre-period placebo test, an
+  outlier-capped re-test, power analysis, and the robustness table the decision policy reads.
 
 Results are written to `reports/stats_results.json` and to the warehouse's `analysis` schema,
 so the AI decision memo can back every number with a SQL query.
@@ -20,61 +25,69 @@ from __future__ import annotations
 
 import argparse
 import logging
-import math
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
 import duckdb
-import numpy as np
 import pandas as pd
 from pydantic import BaseModel, ConfigDict
-from scipy import stats
 
 from src import formatting as fmt
 from src.config import get_settings
 from src.decision_policy import DecisionPolicy, GuardrailStatus, classify_guardrail, load_policy
+from src.estimators import (
+    Comparison,
+    CupedResult,
+    SRMCheck,
+    cuped,
+    minimum_detectable_effect,
+    ratio_delta_test,
+    srm_test,
+    standardized_mean_difference,
+    two_proportion_ztest,
+    welch_ttest,
+)
+from src.reliability import (
+    BootstrapSpec,
+    Reliability,
+    SecondaryClaim,
+    bootstrap_intervals,
+    holm,
+    placebo_checks,
+    power_analysis,
+    robustness_table,
+    summarize_robustness,
+    winsorized_cuped,
+)
+from src.sequential import monitor, simulate_peeking
 from src.warehouse import connect, query_df, write_table
+
+__all__ = [
+    "AnalysisResult",
+    "Comparison",
+    "MetricResult",
+    "cuped",
+    "minimum_detectable_effect",
+    "ratio_delta_test",
+    "run_analysis",
+    "srm_test",
+    "standardized_mean_difference",
+    "two_proportion_ztest",
+    "welch_ttest",
+]
 
 LOG = logging.getLogger("stats_engine")
 
 Estimator = Literal["raw", "cuped"]
 Role = Literal["primary", "secondary", "guardrail"]
-Unit = Literal["rate", "usd", "mins", "count"]
+Unit = Literal["rate", "usd", "mins", "count", "number"]
 
 COVARIATE = "pre_experiment_orders_30d"
 SMD_BALANCE_LIMIT = 0.1
 
 
 # --------------------------------------------------------------------------- result models
-
-
-class Comparison(BaseModel):
-    """Treatment vs control for one metric and one estimator."""
-
-    model_config = ConfigDict(frozen=True)
-
-    control_value: float
-    treatment_value: float
-    n_control: int
-    n_treatment: int
-    abs_diff: float
-    se: float
-    abs_ci_low: float
-    abs_ci_high: float
-    rel_lift: float
-    rel_ci_low: float
-    rel_ci_high: float
-    statistic: float
-    p_value: float
-
-
-class CupedResult(BaseModel):
-    model_config = ConfigDict(frozen=True)
-
-    comparison: Comparison
-    theta: float
-    variance_reduction: float
 
 
 class MetricResult(Comparison):
@@ -85,25 +98,15 @@ class MetricResult(Comparison):
     estimator: Estimator
     method: str
     significant: bool
+    is_decision_estimator: bool = False
     variance_reduction: float | None = None
     cuped_theta: float | None = None
     mde_abs: float | None = None
     guardrail_tolerance: float | None = None
     guardrail_status: GuardrailStatus | None = None
-
-
-class SRMCheck(BaseModel):
-    model_config = ConfigDict(frozen=True)
-
-    scope: str
-    segment: str
-    control_users: int
-    treatment_users: int
-    expected_treatment_share: float
-    observed_treatment_share: float
-    chi2: float
-    p_value: float
-    passed: bool
+    adjustment: str | None = None
+    p_value_adjusted: float | None = None
+    significant_adjusted: bool | None = None
 
 
 class BalanceCheck(BaseModel):
@@ -132,6 +135,7 @@ class AnalysisResult(BaseModel):
     srm_segments: list[SRMCheck]
     balance: list[BalanceCheck]
     metrics: list[MetricResult]
+    reliability: Reliability
 
     def get(self, metric: str, estimator: Estimator = "raw") -> MetricResult:
         for m in self.metrics:
@@ -143,192 +147,13 @@ class AnalysisResult(BaseModel):
     def guardrails(self) -> list[MetricResult]:
         return [m for m in self.metrics if m.role == "guardrail"]
 
-
-# --------------------------------------------------------------------------- estimators
-
-
-def _crit_z(alpha: float) -> float:
-    return float(stats.norm.ppf(1 - alpha / 2))
+    @property
+    def secondary(self) -> list[MetricResult]:
+        """The secondary family at its decision estimator (CUPED where available)."""
+        return [m for m in self.metrics if m.role == "secondary" and m.is_decision_estimator]
 
 
-def _relative_lift(
-    mean_c: float, mean_t: float, var_c: float, var_t: float, crit: float
-) -> tuple[float, float, float]:
-    """Relative lift mean_t / mean_c - 1 with a delta-method CI (var_* are estimate variances)."""
-    if mean_c == 0:
-        return math.nan, math.nan, math.nan
-    rel = mean_t / mean_c - 1.0
-    se = math.sqrt(var_t / mean_c**2 + mean_t**2 * var_c / mean_c**4)
-    return rel, rel - crit * se, rel + crit * se
-
-
-def two_proportion_ztest(
-    successes_c: int, n_c: int, successes_t: int, n_t: int, alpha: float = 0.05
-) -> Comparison:
-    """Pooled-variance z-test for H0: p_t = p_c, with an unpooled (Wald) CI for the difference."""
-    p_c, p_t = successes_c / n_c, successes_t / n_t
-    diff = p_t - p_c
-    pooled = (successes_c + successes_t) / (n_c + n_t)
-    se_pooled = math.sqrt(pooled * (1 - pooled) * (1 / n_c + 1 / n_t))
-    z_stat = diff / se_pooled if se_pooled > 0 else 0.0
-    p_value = float(2 * stats.norm.sf(abs(z_stat)))
-    var_c, var_t = p_c * (1 - p_c) / n_c, p_t * (1 - p_t) / n_t
-    se = math.sqrt(var_c + var_t)
-    crit = _crit_z(alpha)
-    rel, rel_lo, rel_hi = _relative_lift(p_c, p_t, var_c, var_t, crit)
-    return Comparison(
-        control_value=p_c,
-        treatment_value=p_t,
-        n_control=n_c,
-        n_treatment=n_t,
-        abs_diff=diff,
-        se=se,
-        abs_ci_low=diff - crit * se,
-        abs_ci_high=diff + crit * se,
-        rel_lift=rel,
-        rel_ci_low=rel_lo,
-        rel_ci_high=rel_hi,
-        statistic=z_stat,
-        p_value=p_value,
-    )
-
-
-def welch_ttest(y_control: np.ndarray, y_treatment: np.ndarray, alpha: float = 0.05) -> Comparison:
-    """Welch's unequal-variance t-test with a Welch-Satterthwaite CI for the difference in means."""
-    yc = np.asarray(y_control, dtype=float)
-    yt = np.asarray(y_treatment, dtype=float)
-    n_c, n_t = yc.size, yt.size
-    mean_c, mean_t = float(yc.mean()), float(yt.mean())
-    var_c, var_t = float(yc.var(ddof=1)) / n_c, float(yt.var(ddof=1)) / n_t
-    se = math.sqrt(var_c + var_t)
-    diff = mean_t - mean_c
-    t_stat = diff / se if se > 0 else 0.0
-    dof = (var_c + var_t) ** 2 / (var_c**2 / (n_c - 1) + var_t**2 / (n_t - 1)) if se > 0 else 1.0
-    p_value = float(2 * stats.t.sf(abs(t_stat), dof))
-    crit = float(stats.t.ppf(1 - alpha / 2, dof))
-    rel, rel_lo, rel_hi = _relative_lift(mean_c, mean_t, var_c, var_t, crit)
-    return Comparison(
-        control_value=mean_c,
-        treatment_value=mean_t,
-        n_control=n_c,
-        n_treatment=n_t,
-        abs_diff=diff,
-        se=se,
-        abs_ci_low=diff - crit * se,
-        abs_ci_high=diff + crit * se,
-        rel_lift=rel,
-        rel_ci_low=rel_lo,
-        rel_ci_high=rel_hi,
-        statistic=t_stat,
-        p_value=p_value,
-    )
-
-
-def _ratio_with_variance(numerator: np.ndarray, denominator: np.ndarray) -> tuple[float, float]:
-    """Ratio of means and its delta-method variance, with users as independent units."""
-    num = np.asarray(numerator, dtype=float)
-    den = np.asarray(denominator, dtype=float)
-    mean_num, mean_den = float(num.mean()), float(den.mean())
-    ratio = mean_num / mean_den
-    cov = np.cov(num, den, ddof=1)
-    variance = (cov[0, 0] - 2 * ratio * cov[0, 1] + ratio**2 * cov[1, 1]) / (num.size * mean_den**2)
-    return ratio, float(variance)
-
-
-def ratio_delta_test(
-    num_c: np.ndarray,
-    den_c: np.ndarray,
-    num_t: np.ndarray,
-    den_t: np.ndarray,
-    alpha: float = 0.05,
-) -> Comparison:
-    """Two-sample z-test on a ratio metric (sum num / sum den) via the delta method.
-
-    Var(R) ~= [Var(N) - 2R Cov(N, D) + R^2 Var(D)] / (n * mean(D)^2), computed per user, so the
-    correlation between orders of the same user is respected (Deng et al., 2018).
-    """
-    r_c, var_c = _ratio_with_variance(num_c, den_c)
-    r_t, var_t = _ratio_with_variance(num_t, den_t)
-    diff = r_t - r_c
-    se = math.sqrt(var_c + var_t)
-    z_stat = diff / se if se > 0 else 0.0
-    p_value = float(2 * stats.norm.sf(abs(z_stat)))
-    crit = _crit_z(alpha)
-    rel, rel_lo, rel_hi = _relative_lift(r_c, r_t, var_c, var_t, crit)
-    return Comparison(
-        control_value=r_c,
-        treatment_value=r_t,
-        n_control=len(num_c),
-        n_treatment=len(num_t),
-        abs_diff=diff,
-        se=se,
-        abs_ci_low=diff - crit * se,
-        abs_ci_high=diff + crit * se,
-        rel_lift=rel,
-        rel_ci_low=rel_lo,
-        rel_ci_high=rel_hi,
-        statistic=z_stat,
-        p_value=p_value,
-    )
-
-
-def cuped(
-    y_c: np.ndarray, x_c: np.ndarray, y_t: np.ndarray, x_t: np.ndarray, alpha: float = 0.05
-) -> CupedResult:
-    """CUPED (Deng et al., 2013): Y' = Y - theta * (X - mean(X)), theta = Cov(Y, X) / Var(X).
-
-    theta is estimated on both arms pooled, which keeps the estimator unbiased because X is
-    measured before assignment. Variance reduction ~= corr(Y, X)^2.
-    """
-    yc, yt = np.asarray(y_c, dtype=float), np.asarray(y_t, dtype=float)
-    xc, xt = np.asarray(x_c, dtype=float), np.asarray(x_t, dtype=float)
-    y, x = np.concatenate([yc, yt]), np.concatenate([xc, xt])
-    var_x = float(x.var(ddof=1))
-    theta = float(np.cov(y, x, ddof=1)[0, 1] / var_x) if var_x > 0 else 0.0
-    x_bar = float(x.mean())
-    adjusted = welch_ttest(yc - theta * (xc - x_bar), yt - theta * (xt - x_bar), alpha)
-    raw = welch_ttest(yc, yt, alpha)
-    reduction = 1.0 - (adjusted.se / raw.se) ** 2 if raw.se > 0 else 0.0
-    return CupedResult(comparison=adjusted, theta=theta, variance_reduction=reduction)
-
-
-def srm_test(
-    control_users: int,
-    treatment_users: int,
-    expected_treatment_share: float,
-    threshold: float,
-    scope: str = "overall",
-    segment: str = "all",
-) -> SRMCheck:
-    """Chi-square goodness-of-fit of the observed split against the configured allocation."""
-    observed = np.array([control_users, treatment_users], dtype=float)
-    total = observed.sum()
-    expected = total * np.array([1 - expected_treatment_share, expected_treatment_share])
-    chi2, p_value = stats.chisquare(observed, expected)
-    return SRMCheck(
-        scope=scope,
-        segment=segment,
-        control_users=int(control_users),
-        treatment_users=int(treatment_users),
-        expected_treatment_share=expected_treatment_share,
-        observed_treatment_share=float(treatment_users / total) if total else math.nan,
-        chi2=float(chi2),
-        p_value=float(p_value),
-        passed=bool(p_value >= threshold),
-    )
-
-
-def standardized_mean_difference(x_c: np.ndarray, x_t: np.ndarray) -> float:
-    pooled_sd = math.sqrt((np.var(x_c, ddof=1) + np.var(x_t, ddof=1)) / 2)
-    return float((np.mean(x_t) - np.mean(x_c)) / pooled_sd) if pooled_sd > 0 else 0.0
-
-
-def minimum_detectable_effect(se: float, alpha: float, power: float) -> float:
-    """Smallest absolute effect detectable with the given power at this standard error."""
-    return (_crit_z(alpha) + float(stats.norm.ppf(power))) * se
-
-
-# --------------------------------------------------------------------------- orchestration
+# --------------------------------------------------------------------------- metric catalog
 
 
 @dataclass(frozen=True)
@@ -354,6 +179,18 @@ METRICS: tuple[MetricSpec, ...] = (
         column="net_order_value", cuped=True,
     ),
     MetricSpec(
+        "orders_per_user", "Completed orders per user", "secondary", "number", "mean",
+        column="orders_completed", cuped=True,
+    ),
+    MetricSpec(
+        "avg_order_value", "Average order value", "secondary", "usd", "ratio",
+        numerator="net_order_value", denominator="orders_completed",
+    ),
+    MetricSpec(
+        "completed_conversion_rate", "Completed-order conversion", "secondary", "rate",
+        "proportion", column="completed_flag", cuped=True,
+    ),
+    MetricSpec(
         "order_cancel_rate", "Order cancellation rate", "guardrail", "rate", "ratio",
         numerator="orders_canceled", denominator="orders_placed",
     ),
@@ -373,6 +210,20 @@ METHOD_NAMES = {
     "ratio": "delta_method_z_test",
 }
 
+BOOTSTRAP_SPECS: tuple[BootstrapSpec, ...] = tuple(
+    spec
+    for m in METRICS
+    for spec in (
+        BootstrapSpec(m.name, "raw", "ratio", num=m.numerator, den=m.denominator)
+        if m.kind == "ratio"
+        else BootstrapSpec(m.name, "raw", "mean", y=m.column),
+        *([BootstrapSpec(m.name, "cuped", "mean", y=m.column)] if m.cuped else []),
+    )
+)
+
+
+# --------------------------------------------------------------------------- analysis
+
 
 def _compare(spec: MetricSpec, c: pd.DataFrame, t: pd.DataFrame, alpha: float) -> Comparison:
     if spec.kind == "proportion":
@@ -387,6 +238,12 @@ def _compare(spec: MetricSpec, c: pd.DataFrame, t: pd.DataFrame, alpha: float) -
         t[spec.denominator].to_numpy(),
         alpha,
     )
+
+
+def _decision_estimator(spec: MetricSpec, policy: DecisionPolicy) -> Estimator:
+    if spec.role == "primary":
+        return policy.primary_metric.estimator
+    return "cuped" if spec.cuped and spec.role == "secondary" else "raw"
 
 
 def analyze_metrics(
@@ -419,6 +276,7 @@ def analyze_metrics(
                 alpha,
             )
             estimates.append(("cuped", "cuped_welch_t_test", adj.comparison, adj))
+        decision = _decision_estimator(spec, policy)
         for estimator, method, comp, adj in estimates:
             results.append(
                 MetricResult(
@@ -430,6 +288,7 @@ def analyze_metrics(
                     estimator=estimator,
                     method=method,
                     significant=comp.p_value < alpha,
+                    is_decision_estimator=estimator == decision,
                     variance_reduction=adj.variance_reduction if adj else None,
                     cuped_theta=adj.theta if adj else None,
                     mde_abs=(
@@ -441,7 +300,130 @@ def analyze_metrics(
                     guardrail_status=status,
                 )
             )
-    return results
+    return adjust_secondary_family(results, alpha)
+
+
+def adjust_secondary_family(results: list[MetricResult], alpha: float) -> list[MetricResult]:
+    """Holm's correction across the secondary metrics, at each one's decision estimator.
+
+    The primary metric is pre-registered alone (a family of one); guardrails are left
+    uncorrected on purpose, because a correction would make harm harder to detect.
+    """
+    family = [i for i, m in enumerate(results) if m.role == "secondary" and m.is_decision_estimator]
+    adjusted = holm([results[i].p_value for i in family])
+    out = list(results)
+    for i, p_adj in zip(family, adjusted, strict=True):
+        out[i] = results[i].model_copy(
+            update={
+                "adjustment": "holm",
+                "p_value_adjusted": p_adj,
+                "significant_adjusted": p_adj < alpha,
+            }
+        )
+    return out
+
+
+def assess_reliability(
+    users: pd.DataFrame,
+    daily: pd.DataFrame,
+    metrics: list[MetricResult],
+    control: str,
+    treatment: str,
+    policy: DecisionPolicy,
+    experiment_days: int,
+) -> Reliability:
+    """Sequential monitoring, bootstrap, placebo, outliers, power and the robustness table."""
+    alpha = policy.alpha
+    by_key = {(m.metric, m.estimator): m for m in metrics}
+    primary = policy.primary_metric
+    decision = by_key[(primary.name, primary.estimator)]
+    raw = by_key[(primary.name, "raw")]
+
+    guardrails = {
+        name: (g.tolerance, 1 if g.direction == "increase_is_bad" else -1)
+        for name, g in policy.guardrails.items()
+    }
+    looks, sequential = monitor(
+        daily, control, treatment, policy.sequential.mixing_sd, alpha, guardrails
+    )
+    c_days = daily[daily["variant"] == control].sort_values("day_index")
+    t_days = daily[daily["variant"] == treatment].sort_values("day_index")
+    peeking = simulate_peeking(
+        c_days["users"].to_numpy(),
+        t_days["users"].to_numpy(),
+        float(c_days["conversion_rate"].iloc[-1]),
+        policy.sequential.mixing_sd[primary.name],
+        alpha,
+        policy.sequential.peeking_simulations,
+        policy.sequential.seed,
+    )
+
+    cfg = policy.reliability
+    boot = bootstrap_intervals(
+        users, control, treatment, BOOTSTRAP_SPECS, by_key, cfg.bootstrap_resamples, alpha, cfg.seed
+    )
+    placebo = placebo_checks(users, control, treatment, alpha)
+    nov = "net_order_value_per_user"
+    capped, cap = winsorized_cuped(
+        users, control, treatment, "net_order_value", cfg.winsorize_quantile, alpha
+    )
+    c = users[users["variant"] == control]
+    t = users[users["variant"] == treatment]
+    spec = next(m for m in METRICS if m.name == primary.name)
+    power = power_analysis(
+        c[spec.column].to_numpy(float),
+        c[COVARIATE].to_numpy(float),
+        t[spec.column].to_numpy(float),
+        t[COVARIATE].to_numpy(float),
+        primary.name,
+        primary.planned_effect,
+        alpha,
+        policy.power,
+        experiment_days,
+    )
+    secondary = [
+        SecondaryClaim(
+            m.metric,
+            m.estimator,
+            m.abs_diff,
+            m.abs_ci_low,
+            m.abs_ci_high,
+            m.p_value,
+            float(m.p_value_adjusted),
+        )
+        for m in metrics
+        if m.role == "secondary" and m.is_decision_estimator
+    ]
+    seq_primary = next(
+        s for s in sequential if s.metric == primary.name and s.estimator == primary.estimator
+    )
+    rows = robustness_table(
+        primary.name,
+        decision,
+        raw,
+        alpha,
+        boot,
+        primary.estimator,
+        placebo,
+        seq_primary,
+        (nov, by_key[(nov, "cuped")], capped),
+        secondary,
+        cfg.ship_requires,
+    )
+    robust, failed = summarize_robustness(rows)
+    return Reliability(
+        sequential_looks=looks,
+        sequential=sequential,
+        peeking=peeking,
+        bootstrap=boot,
+        placebo=placebo,
+        winsorize_cap=cap,
+        robustness=rows,
+        power=power,
+        required_checks=list(cfg.ship_requires),
+        robust=robust,
+        failed_checks=failed,
+    )
 
 
 def run_analysis(con: duckdb.DuckDBPyConnection, policy: DecisionPolicy) -> AnalysisResult:
@@ -463,10 +445,17 @@ def run_analysis(con: duckdb.DuckDBPyConnection, policy: DecisionPolicy) -> Anal
     experiment_id = str(control_row["experiment_id"])
     control, treatment = str(control_row["variant"]), str(treatment_row["variant"])
     expected_share = float(treatment_row["expected_allocation"])
+    start, end = pd.Timestamp(control_row["start_at"]), pd.Timestamp(control_row["end_at"])
 
     users = query_df(
         con,
         "select * from marts.fct_experiment_user_metrics where experiment_id = ?",
+        [experiment_id],
+    )
+    users["completed_flag"] = (users["orders_completed"] > 0).astype(int)
+    daily = query_df(
+        con,
+        "select * from marts.mart_experiment_daily where experiment_id = ? order by day_index",
         [experiment_id],
     )
     c = users[users["variant"] == control]
@@ -497,14 +486,18 @@ def run_analysis(con: duckdb.DuckDBPyConnection, policy: DecisionPolicy) -> Anal
             balanced=abs(smd) < SMD_BALANCE_LIMIT,
         )
     ]
+    metrics = analyze_metrics(users, control, treatment, policy)
+    reliability = assess_reliability(
+        users, daily, metrics, control, treatment, policy, (end - start).days
+    )
 
     return AnalysisResult(
         experiment_id=experiment_id,
         experiment_name=str(control_row["experiment_name"]),
         control=control,
         treatment=treatment,
-        start_at=pd.Timestamp(control_row["start_at"]).isoformat(),
-        end_at=pd.Timestamp(control_row["end_at"]).isoformat(),
+        start_at=start.isoformat(),
+        end_at=end.isoformat(),
         pre_period_days=int(control_row["pre_period_days"]),
         alpha=policy.alpha,
         power=policy.power,
@@ -513,23 +506,34 @@ def run_analysis(con: duckdb.DuckDBPyConnection, policy: DecisionPolicy) -> Anal
         srm=overall,
         srm_segments=segments,
         balance=balance,
-        metrics=analyze_metrics(users, control, treatment, policy),
+        metrics=metrics,
+        reliability=reliability,
     )
 
 
-def persist(result: AnalysisResult, con: duckdb.DuckDBPyConnection, reports_dir: Path) -> Path:
+# --------------------------------------------------------------------------- persistence
+
+
+def _frame(rows: list[BaseModel], experiment_id: str) -> pd.DataFrame:
+    frame = pd.DataFrame([r.model_dump() for r in rows])
+    frame.insert(0, "experiment_id", experiment_id)
+    return frame
+
+
+def persist(
+    result: AnalysisResult,
+    con: duckdb.DuckDBPyConnection,
+    reports_dir: Path,
+    policy: DecisionPolicy,
+) -> Path:
     """Write results to the `analysis` schema (for SQL citations) and to a JSON report."""
-    metrics = pd.DataFrame([m.model_dump() for m in result.metrics])
-    metrics.insert(0, "experiment_id", result.experiment_id)
-    srm = pd.DataFrame([s.model_dump() for s in [result.srm, *result.srm_segments]])
-    srm.insert(0, "experiment_id", result.experiment_id)
-    balance = pd.DataFrame([b.model_dump() for b in result.balance])
-    balance.insert(0, "experiment_id", result.experiment_id)
+    exp = result.experiment_id
+    rel = result.reliability
     start, end = pd.Timestamp(result.start_at), pd.Timestamp(result.end_at)
     run_config = pd.DataFrame(
         [
             {
-                "experiment_id": result.experiment_id,
+                "experiment_id": exp,
                 "alpha": result.alpha,
                 "ci_level": 1 - result.alpha,
                 "power": result.power,
@@ -537,13 +541,45 @@ def persist(result: AnalysisResult, con: duckdb.DuckDBPyConnection, reports_dir:
                 "experiment_days": (end - start).days,
                 "pre_period_days": result.pre_period_days,
                 "users_analyzed": result.users_analyzed,
+                "planned_effect": policy.primary_metric.planned_effect,
+                "bootstrap_resamples": policy.reliability.bootstrap_resamples,
+                "winsorize_quantile": policy.reliability.winsorize_quantile,
+                "winsorize_cap": rel.winsorize_cap,
+                "secondary_metrics": len(result.secondary),
+                "secondary_significant_raw": sum(m.significant for m in result.secondary),
+                "secondary_significant_holm": sum(
+                    bool(m.significant_adjusted) for m in result.secondary
+                ),
+                "robust": rel.robust,
             }
         ]
     )
-    write_table(con, "analysis", "experiment_results", metrics)
-    write_table(con, "analysis", "srm_checks", srm)
-    write_table(con, "analysis", "balance_checks", balance)
-    write_table(con, "analysis", "run_config", run_config)
+    power = rel.power
+    power_summary = pd.DataFrame(
+        [
+            {
+                "experiment_id": exp,
+                **power.model_dump(exclude={"curve", "sample_size"}),
+            }
+        ]
+    )
+    tables = {
+        "experiment_results": _frame(result.metrics, exp),
+        "srm_checks": _frame([result.srm, *result.srm_segments], exp),
+        "balance_checks": _frame(result.balance, exp),
+        "run_config": run_config,
+        "sequential_looks": _frame(rel.sequential_looks, exp),
+        "sequential_summary": _frame(rel.sequential, exp),
+        "peeking_simulation": _frame([rel.peeking], exp),
+        "bootstrap_intervals": _frame(rel.bootstrap, exp),
+        "placebo_checks": _frame(rel.placebo, exp),
+        "robustness_checks": _frame(rel.robustness, exp),
+        "power_summary": power_summary,
+        "power_curve": _frame(power.curve, exp),
+        "sample_size": _frame(power.sample_size, exp),
+    }
+    for name, frame in tables.items():
+        write_table(con, "analysis", name, frame)
     reports_dir.mkdir(parents=True, exist_ok=True)
     out = reports_dir / "stats_results.json"
     out.write_text(result.model_dump_json(indent=2) + "\n")
@@ -552,6 +588,7 @@ def persist(result: AnalysisResult, con: duckdb.DuckDBPyConnection, reports_dir:
 
 def summary_lines(result: AnalysisResult) -> list[str]:
     srm = result.srm
+    rel = result.reliability
     lines = [
         f"experiment {result.experiment_id}: {result.users_analyzed:,} users analysed",
         f"SRM {'PASS' if srm.passed else 'FAIL'}: {srm.control_users:,} vs {srm.treatment_users:,}"
@@ -562,11 +599,33 @@ def summary_lines(result: AnalysisResult) -> list[str]:
     for m in result.metrics:
         ci = f"[{fmt.diff(m.unit, m.abs_ci_low)}, {fmt.diff(m.unit, m.abs_ci_high)}]"
         status = m.guardrail_status or ("significant" if m.significant else "n.s.")
+        if m.p_value_adjusted is not None:
+            status += f" (Holm p={fmt.p_value(m.p_value_adjusted)})"
         lines.append(
             f"{m.metric:<28}{m.estimator:<7}{fmt.level(m.unit, m.control_value):>12}"
             f"{fmt.level(m.unit, m.treatment_value):>12}{fmt.diff(m.unit, m.abs_diff):>13}"
             f"{ci:>28}{fmt.p_value(m.p_value):>9}  {status}"
         )
+    peek = rel.peeking
+    lines.append(
+        f"peeking ({peek.simulations:,} A/A sims, {peek.looks} daily looks): naive FPR "
+        f"{fmt.rate(peek.naive_peeking_fpr)}, always-valid FPR {fmt.rate(peek.always_valid_fpr)}"
+    )
+    for s in rel.sequential:
+        lines.append(
+            f"sequential {s.metric}/{s.estimator}: always-valid p={fmt.p_value(s.final_always_valid_p_value)}"
+            f", first significant day {s.first_always_valid_significant_day}"
+            + (
+                f", first breach day {s.first_always_valid_breach_day}"
+                if s.role == "guardrail"
+                else ""
+            )
+        )
+    verdict = "ROBUST" if rel.robust else f"NOT ROBUST (failed: {', '.join(rel.failed_checks)})"
+    lines.append(f"robustness: {verdict}")
+    for r in rel.robustness:
+        mark = "ok " if r.agrees else "XX "
+        lines.append(f"  {mark}{r.check_name:<17}{r.metric:<28}{'required' if r.required else ''}")
     return lines
 
 
@@ -578,7 +637,7 @@ def main(argv: list[str] | None = None) -> None:
     policy = load_policy(settings.policy_path)
     with connect(settings.duckdb_path, read_only=False) as con:
         result = run_analysis(con, policy)
-        out = persist(result, con, settings.reports_dir)
+        out = persist(result, con, settings.reports_dir, policy)
     for line in summary_lines(result):
         LOG.info(line)
     LOG.info("wrote %s and analysis.* tables", out)

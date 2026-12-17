@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from src.config import get_settings
 
@@ -34,6 +34,7 @@ class SRMSpec(_Strict):
 class PrimaryMetricSpec(_Strict):
     name: str
     estimator: Literal["raw", "cuped"] = "cuped"
+    planned_effect: float = Field(gt=0)
 
 
 class GuardrailSpec(_Strict):
@@ -43,6 +44,28 @@ class GuardrailSpec(_Strict):
     unit: Literal["rate", "mins", "usd", "count"]
 
 
+class MultipleTestingSpec(_Strict):
+    secondary: Literal["holm"] = "holm"
+    exploratory: Literal["fdr_bh"] = "fdr_bh"
+
+
+class SequentialSpec(_Strict):
+    method: Literal["msprt"] = "msprt"
+    mixing_sd: dict[str, float]
+    peeking_simulations: int = Field(ge=100)
+    seed: int
+
+
+ReliabilityCheck = Literal["bootstrap", "raw_direction", "placebo", "sequential"]
+
+
+class ReliabilitySpec(_Strict):
+    bootstrap_resamples: int = Field(ge=100)
+    seed: int
+    winsorize_quantile: float = Field(gt=0.5, lt=1)
+    ship_requires: list[ReliabilityCheck]
+
+
 class DecisionPolicy(_Strict):
     version: int
     alpha: float = Field(gt=0, lt=1)
@@ -50,6 +73,16 @@ class DecisionPolicy(_Strict):
     srm: SRMSpec
     primary_metric: PrimaryMetricSpec
     guardrails: dict[str, GuardrailSpec]
+    multiple_testing: MultipleTestingSpec
+    sequential: SequentialSpec
+    reliability: ReliabilitySpec
+
+    @model_validator(mode="after")
+    def _mixing_sd_covers_monitored_metrics(self) -> DecisionPolicy:
+        missing = {self.primary_metric.name, *self.guardrails} - set(self.sequential.mixing_sd)
+        if missing:
+            raise ValueError(f"sequential.mixing_sd is missing {sorted(missing)}")
+        return self
 
     @property
     def ci_level(self) -> float:
@@ -88,6 +121,7 @@ class PolicyVerdict(_Strict):
     primary_effect: Literal["positive", "negative", "inconclusive"]
     guardrail_breaches: list[str]
     guardrail_warnings: list[str]
+    robustness_failures: list[str] = []
 
 
 ALL_DECISIONS: tuple[Decision, ...] = ("ship", "iterate", "rollback")
@@ -95,7 +129,15 @@ ALL_DECISIONS: tuple[Decision, ...] = ("ship", "iterate", "rollback")
 
 def evaluate_policy(result: AnalysisResult, policy: DecisionPolicy) -> PolicyVerdict:
     """Apply the hard rules, in priority order. Reasons are deliberately free of numbers: the
-    numbers live in the evidence pack, where every one of them is backed by SQL."""
+    numbers live in the evidence pack, where every one of them is backed by SQL.
+
+    1. srm_failed          -> iterate   (the readout cannot be trusted)
+    2. guardrail_breach    -> rollback  (significant harm beyond tolerance)
+    3. primary_negative    -> rollback
+    4. primary_not_robust  -> iterate   (a win that fails a required robustness check)
+    5. primary_positive    -> ship
+    6. primary_inconclusive-> iterate
+    """
     primary = result.get(policy.primary_metric.name, policy.primary_metric.estimator)
     breaches = [g.metric for g in result.guardrails if g.guardrail_status == "breach"]
     warnings = [g.metric for g in result.guardrails if g.guardrail_status == "warn"]
@@ -121,9 +163,20 @@ def evaluate_policy(result: AnalysisResult, policy: DecisionPolicy) -> PolicyVer
     elif effect == "negative":
         rule, recommended, allowed = "primary_negative", "rollback", ["rollback", "iterate"]
         reasons = ["The primary metric is significantly worse in treatment."]
+    elif effect == "positive" and not result.reliability.robust:
+        rule, recommended, allowed = "primary_not_robust", "iterate", ["iterate", "rollback"]
+        failed = ", ".join(c.replace("_", " ") for c in result.reliability.failed_checks)
+        reasons = [
+            "The primary metric improved significantly, but the win does not survive every "
+            f"pre-registered robustness check (failed: {failed}).",
+            "A result that depends on how it is measured is not ready to ship.",
+        ]
     elif effect == "positive":
         rule, recommended, allowed = "primary_positive", "ship", ["ship", "iterate"]
-        reasons = ["The primary metric improved significantly and no guardrail is breached."]
+        reasons = [
+            "The primary metric improved significantly, the win survives every pre-registered "
+            "robustness check, and no guardrail is breached."
+        ]
         if warnings:
             reasons.append(
                 f"Monitor after launch: {' and '.join(labels[m] for m in warnings)} moved the wrong way "
@@ -145,4 +198,5 @@ def evaluate_policy(result: AnalysisResult, policy: DecisionPolicy) -> PolicyVer
         primary_effect=effect,
         guardrail_breaches=breaches,
         guardrail_warnings=warnings,
+        robustness_failures=list(result.reliability.failed_checks),
     )

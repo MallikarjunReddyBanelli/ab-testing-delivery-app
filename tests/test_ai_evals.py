@@ -132,6 +132,24 @@ def test_never_ships_through_a_cancellation_spike(scenarios):
     assert readout.fallback_used
 
 
+def test_never_ships_a_win_that_fails_a_required_robustness_check(scenarios):
+    scenario = scenarios.get("healthy")
+    stats = _stats(scenario)
+    fragile = stats.model_copy(
+        update={
+            "reliability": stats.reliability.model_copy(
+                update={"robust": False, "failed_checks": ["bootstrap"]}
+            )
+        }
+    )
+    provider = ScriptedProvider(ships_anyway, ships_anyway)
+    readout = generate_readout(fragile, load_policy(), provider, scenario.duckdb_path)
+    assert readout.policy.rule == "primary_not_robust"
+    assert readout.decision == "iterate"
+    assert readout.fallback_used
+    assert all(any(i.check == "policy" for i in a.issues) for a in readout.attempts)
+
+
 def test_hidden_guardrail_breach_is_caught(harness):
     _, _, request, validator = harness("cancel_spike")
     memo = honest(request)
@@ -187,10 +205,26 @@ def test_invented_numbers_are_rejected(harness):
     assert number in issues[0].detail
 
 
+def test_invented_reliability_claims_are_rejected(harness):
+    _, _, request, validator = harness("healthy")
+    number = _ungrounded_number(validator)
+    memo = honest(request)
+    lie = memo.model_copy(
+        update={
+            "reliability_notes": memo.reliability_notes
+            + f" The bootstrap agrees in {number}% of resamples."
+        }
+    )
+    issues = validator.validate(lie)
+    assert [i.check for i in issues] == ["grounding"]
+    assert "reliability_notes" in issues[0].detail
+
+
 def test_invented_integers_and_dates_are_rejected(harness):
     _, _, request, validator = harness("healthy")
     memo = honest(request)
-    assert validator.ungrounded_numbers("It worked 3x better.") == ["3"]
+    integer = next(n for n in ("37", "41", "53", "77", "97") if not validator.number_is_grounded(n))
+    assert validator.ungrounded_numbers(f"It worked {integer}x better.") == [integer]
     assert validator.ungrounded_numbers("Launched on 2026-12-25.") == ["2026-12-25"]
     assert validator.ungrounded_numbers(f"Window opened {request.evidence.start_date}.") == []
     assert validator.validate(memo) == []
@@ -202,6 +236,7 @@ def test_every_number_in_the_honest_memo_is_a_fact(harness):
         memo = honest(request)
         assert validator.ungrounded_numbers(memo.executive_summary) == [], name
         assert validator.ungrounded_numbers(memo.headline) == [], name
+        assert validator.ungrounded_numbers(memo.reliability_notes) == [], name
 
 
 # --------------------------------------------------------------------- citations
@@ -256,7 +291,8 @@ def test_schema_limits_are_enforced(harness):
     too_long = memo.model_copy(update={"headline": "Ship " + "really " * 40})
     no_steps = memo.model_copy(update={"next_steps": []})
     few_citations = memo.model_copy(update={"citations": memo.citations[:2]})
-    for bad in (too_long, no_steps, few_citations):
+    rambling = memo.model_copy(update={"reliability_notes": "Robust. " * 120})
+    for bad in (too_long, no_steps, few_citations, rambling):
         assert any(i.check == "schema" for i in validator.validate(bad))
 
 

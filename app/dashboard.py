@@ -27,6 +27,17 @@ CONTROL_COLOR = "#94A3B8"
 TREATMENT_COLOR = "#0F766E"
 VARIANT_SCALE = alt.Scale(domain=["control", "treatment"], range=[CONTROL_COLOR, TREATMENT_COLOR])
 STATUS_ICON = {"pass": "🟢", "warn": "🟠", "breach": "🔴", "fail": "🔴"}
+
+
+def pp_axis(title: str | None = None, decimals: int = 1, **kwargs) -> alt.Axis:
+    """Axis for differences of rates: 0.012 -> '+1.2 pp' (a '%' label would be ambiguous)."""
+    return alt.Axis(
+        title=title,
+        labelExpr=f"format(datum.value * 100, '+.{decimals}f') + ' pp'",
+        **kwargs,
+    )
+
+
 DECISION_STYLE = {
     "ship": ("success", "✅"),
     "iterate": ("warning", "🔁"),
@@ -151,6 +162,8 @@ def render_memo(readout: dict | None) -> None:
     with left:
         st.subheader(memo["headline"])
         st.write(memo["executive_summary"])
+        st.markdown("**Statistical reliability**")
+        st.write(memo["reliability_notes"])
         st.markdown("**Next steps**")
         st.markdown("\n".join(f"{i}. {step}" for i, step in enumerate(memo["next_steps"], 1)))
     with right, st.container(border=True):
@@ -225,7 +238,13 @@ def _ci_chart(rows: pd.DataFrame, axis_format: str, tolerance: float | None = No
     base = alt.Chart(rows).encode(y=alt.Y("estimator:N", title=None, sort=["raw", "CUPED"]))
     layers = [
         base.mark_rule(strokeWidth=4).encode(
-            x=alt.X("low:Q", title=x_title, axis=alt.Axis(format=axis_format, tickCount=8)),
+            x=alt.X(
+                "low:Q",
+                title=x_title,
+                axis=pp_axis(x_title, 2 if "2" in axis_format else 1, tickCount=8)
+                if axis_format.startswith("pp")
+                else alt.Axis(format=axis_format, tickCount=8),
+            ),
             x2="high:Q",
             color=alt.Color("estimator:N", scale=colors, legend=None),
             tooltip=["estimator", "label", "p"],
@@ -272,7 +291,7 @@ def render_lift(stats: dict) -> None:
         "interval gets narrower."
     )
     for metric, title, unit, axis in (
-        ("conversion_rate", "Checkout conversion (percentage points)", "rate", "+.1%"),
+        ("conversion_rate", "Checkout conversion (percentage points)", "rate", "pp"),
         ("net_order_value_per_user", "Net order value per user (USD)", "usd", "$.2f"),
     ):
         rows = _ci_rows(stats, metric, ("raw", "cuped"), unit)
@@ -308,7 +327,7 @@ def render_guardrails(stats: dict, summary: pd.DataFrame) -> None:
     rows = []
     for g in (m for m in stats["metrics"] if m["role"] == "guardrail"):
         unit = g["unit"]
-        axis = "+.2%" if unit == "rate" else "+.1f"
+        axis = "pp2" if unit == "rate" else "+.1f"
         chart_rows = _ci_rows(stats, g["metric"], ("raw",), unit)
         st.markdown(
             f"**{STATUS_ICON[g['guardrail_status']]} {g['label']} · {g['guardrail_status']}**"
@@ -399,6 +418,265 @@ def render_health(stats: dict) -> None:
     )
 
 
+PLACEBO_UNITS = {"pre_period_conversion": "rate", "pre_period_net_value": "usd"}
+
+
+def _units(stats: dict) -> dict[str, str]:
+    return {**{m["metric"]: m["unit"] for m in stats["metrics"]}, **PLACEBO_UNITS}
+
+
+def _interval(unit: str, low: float | None, high: float | None) -> str:
+    if low is None or high is None:
+        return ""
+    return f"[{fmt.diff(unit, low)}, {fmt.diff(unit, high)}]"
+
+
+def _day(value: int | None) -> str:
+    return f"day {value}" if value is not None else "never"
+
+
+def render_reliability(stats: dict) -> None:
+    rel = stats["reliability"]
+    units = _units(stats)
+    primary = next(
+        m for m in stats["metrics"] if m["role"] == "primary" and m["is_decision_estimator"]
+    )
+    seq = next(
+        s
+        for s in rel["sequential"]
+        if s["metric"] == primary["metric"] and s["estimator"] == primary["estimator"]
+    )
+    peek = rel["peeking"]
+    verdict = "✅ robust" if rel["robust"] else "❌ not robust: " + ", ".join(rel["failed_checks"])
+    st.markdown(
+        f"**Can the result be trusted?** {verdict}. A win is only shippable if every check the "
+        f"policy requires agrees with it ({', '.join(rel['required_checks'])})."
+    )
+
+    st.markdown("#### Safe to check every day: always-valid sequential testing")
+    cols = st.columns(4)
+    cols[0].metric(
+        "Naive daily peeking",
+        fmt.rate(peek["naive_peeking_fpr"]),
+        help="False-positive rate when a fixed-horizon z-test is checked every day and the "
+        f"experiment stops at the first p < {fmt.trimmed(stats['alpha'])} "
+        f"({fmt.count(peek['simulations'])} A/A simulations on this test's traffic).",
+        border=True,
+    )
+    cols[1].metric(
+        "Always-valid (mSPRT)",
+        fmt.rate(peek["always_valid_fpr"]),
+        help="False-positive rate of the mixture SPRT checked every day.",
+        border=True,
+    )
+    cols[2].metric(
+        "One look at the planned end",
+        fmt.rate(peek["fixed_horizon_fpr"]),
+        border=True,
+    )
+    cols[3].metric(
+        "Earliest safe call",
+        _day(seq["first_always_valid_significant_day"]),
+        delta=f"naive test: {_day(seq['first_naive_significant_day'])}",
+        delta_color="off",
+        delta_arrow="off",
+        border=True,
+    )
+    looks = pd.DataFrame(
+        [
+            lk
+            for lk in rel["sequential_looks"]
+            if lk["metric"] == primary["metric"] and lk["estimator"] == primary["estimator"]
+        ]
+    )
+    naive_label, valid_label = "Naive 95% CI", "Always-valid 95% interval"
+    bands = pd.concat(
+        [
+            looks.assign(band=valid_label, low=looks["cs_low"], high=looks["cs_high"]),
+            looks.assign(band=naive_label, low=looks["naive_ci_low"], high=looks["naive_ci_high"]),
+        ]
+    )
+    band_scale = alt.Scale(domain=[valid_label, naive_label], range=[TREATMENT_COLOR, "#F59E0B"])
+    x = alt.X("day_index:Q", title="Experiment day", axis=alt.Axis(tickMinStep=1, format="d"))
+    chart = alt.layer(
+        alt.Chart(bands)
+        .mark_area(opacity=0.28)
+        .encode(
+            x=x,
+            y=alt.Y("low:Q", axis=pp_axis("Treatment − control, CUPED")),
+            y2="high:Q",
+            color=alt.Color(
+                "band:N",
+                scale=band_scale,
+                sort=[valid_label, naive_label],
+                title=None,
+                legend=alt.Legend(orient="top", labelLimit=320),
+            ),
+        ),
+        alt.Chart(looks)
+        .mark_line(point=True, color="#0F172A")
+        .encode(
+            x=x,
+            y="estimate:Q",
+            tooltip=[
+                alt.Tooltip("day_index:Q", title="day"),
+                alt.Tooltip("estimate:Q", format="+.2%"),
+                alt.Tooltip("naive_p_value:Q", format=".4f", title="naive p"),
+                alt.Tooltip("always_valid_p_value:Q", format=".4f", title="always-valid p"),
+            ],
+        ),
+        alt.Chart(looks).mark_rule(color="#475569").encode(y=alt.datum(0)),
+    )
+    st.altair_chart(chart, width="stretch", height=300)
+    st.caption(
+        "The naive interval is only valid at a single, pre-planned look. The always-valid "
+        "interval (a confidence sequence) covers the true effect at every look at once, so the "
+        "experiment can be stopped the first day it excludes zero."
+    )
+    guardrail_rows = [
+        {
+            "Guardrail": next(m["label"] for m in stats["metrics"] if m["metric"] == s["metric"]),
+            "Always-valid p (final)": fmt.p_value(s["final_always_valid_p_value"]),
+            "Always-valid interval": _interval(
+                units[s["metric"]], s["final_cs_low"], s["final_cs_high"]
+            ),
+            "First significant": _day(s["first_always_valid_significant_day"]),
+            "First breach": _day(s["first_always_valid_breach_day"]),
+        }
+        for s in rel["sequential"]
+        if s["role"] == "guardrail"
+    ]
+    st.dataframe(pd.DataFrame(guardrail_rows), hide_index=True, width="stretch")
+
+    st.markdown("#### Robustness: does the conclusion depend on how it is measured?")
+    st.dataframe(
+        pd.DataFrame(
+            [
+                {
+                    "Check": r["label"],
+                    "Metric": r["metric"],
+                    "Estimate": fmt.diff(units[r["metric"]], r["estimate"])
+                    if r["estimate"] is not None
+                    else "",
+                    "95% interval": _interval(units[r["metric"]], r["ci_low"], r["ci_high"]),
+                    "p": fmt.p_value(r["p_value"]) if r["p_value"] is not None else "",
+                    "Agrees": "✅" if r["agrees"] else "❌",
+                    "Required to ship": "yes" if r["required"] else "",
+                }
+                for r in rel["robustness"]
+            ]
+        ),
+        hide_index=True,
+        width="stretch",
+    )
+
+    left, right = st.columns(2, gap="large")
+    with left:
+        st.markdown("#### Bootstrap vs analytic intervals")
+        st.dataframe(
+            pd.DataFrame(
+                [
+                    {
+                        "Metric": b["metric"],
+                        "Estimator": b["estimator"],
+                        "Analytic 95% CI": _interval(
+                            units[b["metric"]], b["analytic_ci_low"], b["analytic_ci_high"]
+                        ),
+                        "Bootstrap 95% CI": _interval(
+                            units[b["metric"]], b["bootstrap_ci_low"], b["bootstrap_ci_high"]
+                        ),
+                        "SE ratio": f"{b['se_ratio']:.3f}",
+                    }
+                    for b in rel["bootstrap"]
+                ]
+            ),
+            hide_index=True,
+            width="stretch",
+            height=36 * (len(rel["bootstrap"]) + 1) + 3,
+        )
+        st.caption(
+            f"{fmt.count(rel['bootstrap'][0]['resamples'])} user-level resamples per arm. An SE "
+            "ratio near 1 means the normal approximation and the delta method hold."
+        )
+    with right:
+        st.markdown("#### Secondary metrics after Holm's correction")
+        st.dataframe(
+            pd.DataFrame(
+                [
+                    {
+                        "Metric": m["label"],
+                        "Estimator": m["estimator"],
+                        "Difference": fmt.diff(m["unit"], m["abs_diff"]),
+                        "p": fmt.p_value(m["p_value"]),
+                        "Holm p": fmt.p_value(m["p_value_adjusted"]),
+                        "Significant after correction": "✅" if m["significant_adjusted"] else "—",
+                    }
+                    for m in stats["metrics"]
+                    if m["role"] == "secondary" and m["is_decision_estimator"]
+                ]
+            ),
+            hide_index=True,
+            width="stretch",
+        )
+        st.caption(
+            "The secondary metrics are one family (family-wise error control). Guardrails are "
+            "deliberately not corrected: a correction would make harm harder to detect."
+        )
+
+    power = rel["power"]
+    st.markdown("#### Power: could this test have detected the effect it was designed for?")
+    curve = pd.DataFrame(power["curve"])
+    curve["estimator"] = curve["estimator"].map({"raw": "raw", "cuped": "CUPED"})
+    est_scale = alt.Scale(domain=["raw", "CUPED"], range=[CONTROL_COLOR, TREATMENT_COLOR])
+    power_chart = alt.layer(
+        alt.Chart(curve)
+        .mark_line(strokeWidth=3)
+        .encode(
+            x=alt.X("effect_abs:Q", axis=pp_axis("True lift")),
+            y=alt.Y(
+                "power:Q", title="Power", axis=alt.Axis(format="%"), scale=alt.Scale(domain=[0, 1])
+            ),
+            color=alt.Color(
+                "estimator:N", scale=est_scale, title=None, legend=alt.Legend(orient="top")
+            ),
+            tooltip=[
+                "estimator",
+                alt.Tooltip("effect_abs:Q", format="+.2%", title="lift"),
+                alt.Tooltip("power:Q", format=".1%"),
+            ],
+        ),
+        alt.Chart(curve)
+        .mark_rule(color="#DC2626", strokeDash=[6, 4])
+        .encode(x=alt.datum(power["planned_effect"])),
+        alt.Chart(curve)
+        .mark_rule(color="#475569", strokeDash=[2, 3])
+        .encode(y=alt.datum(power["target_power"])),
+    )
+    left, right = st.columns([3, 2], gap="large")
+    left.altair_chart(power_chart, width="stretch", height=280)
+    sizes = pd.DataFrame(power["sample_size"])
+    table = sizes.pivot(index="effect_abs", columns="estimator", values="users_per_arm")
+    days = sizes.pivot(index="effect_abs", columns="estimator", values="days_needed")
+    right.dataframe(
+        pd.DataFrame(
+            {
+                "Lift to detect": [fmt.pp(e) for e in table.index],
+                "Users per arm (raw)": [fmt.count(v) for v in table["raw"]],
+                "Users per arm (CUPED)": [fmt.count(v) for v in table["cuped"]],
+                "Days (CUPED)": [f"{v:.1f}" for v in days["cuped"]],
+            }
+        ),
+        hide_index=True,
+        width="stretch",
+    )
+    right.caption(
+        f"Red line: the planned {fmt.pp(power['planned_effect'])} lift. At this sample size CUPED "
+        f"has {fmt.share(power['power_at_planned_effect_cuped'])} power for it (raw: "
+        f"{fmt.share(power['power_at_planned_effect_raw'])}). Days assume this test's average "
+        f"enrolment of {fmt.count(power['avg_daily_users_per_arm'])} users per arm per day."
+    )
+
+
 def render_quality(audit: pd.DataFrame) -> None:
     st.markdown(
         "Every edge case the event generator injects is counted here, and CI asserts each count "
@@ -452,6 +730,7 @@ def main() -> None:
             "Funnel",
             "Lift: raw vs CUPED",
             "Guardrails",
+            "Reliability",
             "Experiment health",
             "Data quality",
         ]
@@ -465,8 +744,10 @@ def main() -> None:
     with tabs[3]:
         render_guardrails(stats, data["summary"])
     with tabs[4]:
-        render_health(stats)
+        render_reliability(stats)
     with tabs[5]:
+        render_health(stats)
+    with tabs[6]:
         render_quality(data["audit"])
     st.caption(
         f"Warehouse `{db_path.name}` (read-only) · statistics `{stats_path.name}` · "

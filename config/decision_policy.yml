@@ -3,10 +3,10 @@
 # The statistics engine evaluates every guardrail with these thresholds, and
 # src/decision_policy.py turns the results into the set of decisions the AI agent is allowed
 # to make. The LLM can choose between allowed decisions; it can never override a hard rule.
-version: 1
+version: 2
 
 alpha: 0.05      # two-sided significance level for every comparison
-power: 0.80      # used for the minimum detectable effect (MDE) readout
+power: 0.80      # used for the minimum detectable effect (MDE) and the sample-size table
 
 srm:
   # Sample ratio mismatch fails below this chi-square p-value. A strict threshold because
@@ -18,6 +18,9 @@ primary_metric:
   # Pre-registered decision estimate. CUPED is unbiased and has lower variance than the raw
   # difference, so it is the estimate the decision rests on; the raw estimate is reported too.
   estimator: cuped
+  # The absolute lift the test was designed to detect (+1 percentage point). It anchors the
+  # power analysis, the sequential test's mixing scale and the "surprisingly large" trigger.
+  planned_effect: 0.01
 
 guardrails:
   # breach = statistically significant degradation of at least `tolerance`  -> blocks shipping
@@ -38,3 +41,35 @@ guardrails:
     direction: increase_is_bad
     tolerance: 0.02    # +2 percentage points
     unit: rate
+
+multiple_testing:
+  # Confirmatory claims on the secondary success metrics are one family, corrected with Holm
+  # (family-wise error). The primary metric is pre-registered alone and needs no correction.
+  # Guardrails are NOT corrected on purpose: a correction makes harm harder to detect.
+  secondary: holm
+  # The investigation's segment search is exploratory: Benjamini-Hochberg (false discovery rate).
+  exploratory: fdr_bh
+
+sequential:
+  # Always-valid inference (mSPRT) so the experiment can be checked every day without inflating
+  # false positives. mixing_sd (tau) is the effect size worth detecting, in each metric's units.
+  method: msprt
+  mixing_sd:
+    conversion_rate: 0.01              # the planned effect
+    order_cancel_rate: 0.005           # guardrails: their tolerance
+    avg_delivery_duration_mins: 2.0
+    late_delivery_rate: 0.02
+  peeking_simulations: 10000           # A/A simulations behind the peeking false-positive rates
+  seed: 20261102
+
+reliability:
+  bootstrap_resamples: 2000
+  seed: 20261102
+  winsorize_quantile: 0.99
+  # A significant primary win may only be shipped if every check listed here agrees with it;
+  # otherwise the policy downgrades the decision to iterate (rule: primary_not_robust).
+  #   bootstrap:     the bootstrap interval of the pre-registered estimator reaches the same verdict
+  #   raw_direction: the unadjusted difference points the same way as the CUPED estimate
+  #   placebo:       no "effect" on pre-experiment behaviour (Holm-corrected)
+  # The sequential, winsorised and multiple-testing rows are reported but informational.
+  ship_requires: [bootstrap, raw_direction, placebo]

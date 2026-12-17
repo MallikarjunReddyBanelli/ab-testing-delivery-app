@@ -28,12 +28,15 @@ def test_dashboard_renders_the_healthy_readout(monkeypatch, healthy):
         "Funnel",
         "Lift: raw vs CUPED",
         "Guardrails",
+        "Reliability",
         "Experiment health",
         "Data quality",
     ]
     labels = [m.label for m in app.metric]
     assert "Sample ratio check" in labels
     assert "CUPED variance reduction" in labels
+    # Reliability tab: the peeking simulation and the earliest always-valid call.
+    assert {"Naive daily peeking", "Always-valid (mSPRT)", "Earliest safe call"} <= set(labels)
 
 
 @pytest.mark.parametrize(("name", "banner"), [("srm", "warning"), ("cancel_spike", "error")])
