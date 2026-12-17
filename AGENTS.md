@@ -9,9 +9,10 @@ Instructions for AI coding agents (and humans) working in this repository.
 | Install (Python 3.12, pinned lock) | `make setup` |
 | Generate raw data + load seeds | `make seed` (knobs: `SRM=1`, `CANCEL_SPIKE=1`, `CONVERSION_LIFT_PP=0`, `SEED`, `USERS`) |
 | Build the warehouse + data tests | `make transform` |
-| Statistics + AI memo (writes `reports/` and `analysis.*`) | `make analyze` |
+| Statistics, AI investigation, AI memo (writes `reports/`, `analysis.*`, `investigation.*`) | `make analyze` |
+| Re-run only the investigation | `make investigate` |
 | Data tests + full pytest suite | `make test` |
-| AI evals only / against a live LLM | `make eval` / `make eval LIVE=1` |
+| AI evals (memo + investigation) / against a live LLM | `make eval` / `make eval LIVE=1` |
 | Dashboard | `make dashboard` |
 | Everything | `make all` |
 | Lint / format | `make lint` / `make format` |
@@ -36,11 +37,15 @@ Run dbt through `make`, or export `DUCKDB_PATH` and `RAW_DATA_DIR` and pass
   `config/decision_policy.yml` holds alpha, the SRM threshold, the guardrail tolerances, the
   sequential mixing scales and the robustness checks a win must pass to ship.
 - `src/decision_policy.py`: guardrail classification and the hard decision rules.
+- `src/investigator.py`, `src/investigation_tools.py`, `src/investigation_schema.py`: the AI
+  investigation (triggers, plan -> whitelisted tools -> report, validators, offline playbook).
+  `src/grounding.py` holds the number-grounding and citation checks shared with the memo.
 - `src/ai_readout.py`, `src/llm_providers.py` and `src/memo_schema.py`: the evidence pack,
   providers, validators and the repair/fallback loop.
 - `app/dashboard.py`: Streamlit app. Read-only. Uses short-lived connections.
 - `tests/`: `conftest.py` builds each scenario warehouse (healthy, srm, cancel_spike, flat)
-  from scratch in a temp dir, so tests never depend on `data/`.
+  from scratch in a temp dir, so tests never depend on `data/`. Agent evals that run the
+  investigation write `investigation.*`, so they work on a private copy of the warehouse.
 
 ## Rules
 
@@ -67,5 +72,11 @@ Run dbt through `make`, or export `DUCKDB_PATH` and `RAW_DATA_DIR` and pass
    needs SQL that returns exactly one value. A new failure mode gets an adversarial eval in
    `tests/test_ai_evals.py`.
 7. **Pin everything.** Add direct dependencies to `requirements.in` with `==`, then `make lock`.
-8. **Verify before claiming.** A change is done when `make transform`, `make analyze`,
+8. **Investigation:** the model chooses tools; it never writes SQL. A new tool takes enum
+   arguments only, runs fixed queries, and its tests go into the run's single BH family. A segment
+   is a root cause only if it meets the rule in `apply_fdr` (FDR-significant, different from the
+   rest, and the symptom vanishes outside it). Never loosen that rule to make a scenario pass:
+   each scenario's true cause is recorded in the generator manifest (`root_causes`) and the evals
+   check the investigation against it, including blaming nothing where nothing was injected.
+9. **Verify before claiming.** A change is done when `make transform`, `make analyze`,
    `make test` and `make lint` all pass.

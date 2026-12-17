@@ -1,0 +1,96 @@
+-- Grain: one row per (data-quality check, variant). Where mart_data_quality_audit counts what
+-- the pipeline removed or excluded in total, this mart asks whether it hit one arm harder than
+-- the other: a variant-dependent data-quality problem can fake a treatment effect or a sample
+-- ratio mismatch. The investigation's `data_quality_by_variant` tool tests these rates.
+with variants as (
+
+    select experiment_id, variant, variant_key from {{ ref('dim_experiment_variants') }}
+
+),
+
+raw_exposures as (
+
+    select lower(trim(variant)) as variant, count(*) as raw_rows, count(distinct event_id) as events
+    from {{ source('raw', 'user_exposures') }}
+    group by lower(trim(variant))
+
+),
+
+assignments as (
+
+    select variant, count(*) as users, count(*) filter (where is_crossover) as crossovers
+    from {{ ref('int_experiment_assignments') }}
+    group by variant
+
+),
+
+clean_user_orders as (
+
+    -- Every order of a clean experiment user, attributed or not.
+    select
+        a.variant,
+        count(*)                                                    as orders,
+        count(*) filter (where o.placed_at < a.first_exposed_at)    as pre_exposure_orders
+    from {{ ref('stg_checkout_orders') }} as o
+    inner join {{ ref('int_experiment_assignments') }} as a
+        on o.user_id = a.user_id
+    where not a.is_crossover
+    group by a.variant
+
+),
+
+attributed_orders as (
+
+    select
+        variant,
+        sum(late_arriving_courier_events)                           as late_events,
+        count(*) filter (where not is_canceled)                     as open_orders,
+        count(*) filter (
+            where not is_canceled and delivery_status not in ('delivered', 'failed')
+        )                                                           as orders_without_outcome
+    from {{ ref('fct_orders') }}
+    group by variant
+
+),
+
+courier_events as (
+
+    select f.variant, sum(d.courier_events) as courier_events
+    from {{ ref('fct_orders') }} as f
+    inner join {{ ref('int_order_delivery_outcomes') }} as d
+        on f.order_id = d.order_id
+    group by f.variant
+
+),
+
+checks as (
+
+    select 'duplicate_exposure_events' as check_name, variant,
+        raw_rows - events as affected_rows, events as rows_at_risk
+    from raw_exposures
+    union all
+    select 'crossover_users', variant, crossovers, users from assignments
+    union all
+    select 'pre_exposure_orders', variant, pre_exposure_orders, orders from clean_user_orders
+    union all
+    select 'late_arriving_courier_events', a.variant, a.late_events, c.courier_events
+    from attributed_orders as a
+    inner join courier_events as c
+        on a.variant = c.variant
+    union all
+    select 'orders_without_delivery_outcome', variant, orders_without_outcome, open_orders
+    from attributed_orders
+
+)
+
+select
+    v.experiment_id,
+    v.variant_key,
+    v.variant,
+    c.check_name,
+    cast(c.affected_rows as bigint)                                 as affected_rows,
+    cast(c.rows_at_risk as bigint)                                  as rows_at_risk,
+    c.affected_rows / nullif(c.rows_at_risk, 0)                     as rate
+from checks as c
+inner join variants as v
+    on c.variant = v.variant

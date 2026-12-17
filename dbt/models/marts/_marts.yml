@@ -46,6 +46,20 @@ models:
               arguments:
                 to: ref('dim_experiment_variants')
                 field: variant_key
+      - name: daypart
+        description: >
+          breakfast 06-10, lunch 11-13, afternoon 14-16, dinner_peak 17-20, late_night 21-05
+          (hour of placed_at, market-local). Used by the investigation's segment search.
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: ["breakfast", "lunch", "afternoon", "dinner_peak", "late_night"]
+      - name: order_hour
+        data_tests:
+          - expression_is_true:
+              arguments:
+                expression: "order_hour between 0 and 23"
       - name: delivery_status
         data_tests:
           - accepted_values:
@@ -175,6 +189,35 @@ models:
                 expression: "day_index between 1 and 14"
       - name: users
         data_tests: [not_null]
+
+  - name: mart_data_quality_by_variant
+    description: >
+      Data-quality rates split by variant: one row per check per variant, with the rows
+      affected (numerator) out of the rows at risk (denominator). An investigation compares the
+      arms to rule out (or in) a pipeline problem that hits one variant harder than the other.
+    data_tests:
+      - expression_is_true:
+          arguments:
+            expression: "affected_rows >= 0 and affected_rows <= rows_at_risk and rate between 0 and 1"
+    columns:
+      - name: check_name
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values:
+                  - duplicate_exposure_events
+                  - crossover_users
+                  - pre_exposure_orders
+                  - late_arriving_courier_events
+                  - orders_without_delivery_outcome
+      - name: variant_key
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_experiment_variants')
+                field: variant_key
 
   - name: mart_data_quality_audit
     description: >

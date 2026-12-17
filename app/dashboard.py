@@ -164,6 +164,8 @@ def render_memo(readout: dict | None) -> None:
         st.write(memo["executive_summary"])
         st.markdown("**Statistical reliability**")
         st.write(memo["reliability_notes"])
+        st.markdown("**Investigation**")
+        st.write(memo["investigation_summary"])
         st.markdown("**Next steps**")
         st.markdown("\n".join(f"{i}. {step}" for i, step in enumerate(memo["next_steps"], 1)))
     with right, st.container(border=True):
@@ -677,6 +679,185 @@ def render_reliability(stats: dict) -> None:
     )
 
 
+HYPOTHESIS_ICON = {"supported": "✅", "refuted": "❌", "inconclusive": "❔"}
+SEVERITY_ICON = {"high": "🔴", "medium": "🟠"}
+
+
+def _segment_chart(call: dict, stats: dict) -> alt.LayerChart:
+    """Forest plot of a segment_effect / effect_trend call, or treatment shares of an SRM call."""
+    if call["srm"]:
+        rows = pd.DataFrame(call["srm"])
+        rows["verdict"] = rows.apply(
+            lambda r: "localises" if r["localizes"] else ("fails" if r["fails"] else "passes"),
+            axis=1,
+        )
+        scale = alt.Scale(
+            domain=["localises", "fails", "passes"], range=["#DC2626", "#F59E0B", CONTROL_COLOR]
+        )
+        y = alt.Y(
+            "segment:N",
+            sort=alt.EncodingSortField("treatment_share", order="ascending"),
+            title=None,
+            axis=alt.Axis(labelLimit=240, labelOverlap=False),
+        )
+        return alt.layer(
+            alt.Chart(rows)
+            .mark_circle(size=220, opacity=1)
+            .encode(
+                y=y,
+                x=alt.X(
+                    "treatment_share:Q",
+                    title="Treatment share of users",
+                    scale=alt.Scale(zero=False, padding=20),
+                    axis=alt.Axis(format=".1%"),
+                ),
+                color=alt.Color(
+                    "verdict:N", scale=scale, title=None, legend=alt.Legend(orient="top")
+                ),
+                tooltip=[
+                    "segment",
+                    alt.Tooltip("treatment_share:Q", format=".2%"),
+                    alt.Tooltip("q_value:Q", format=".2g", title="BH q"),
+                    alt.Tooltip("complement_p_value:Q", format=".4f", title="p outside"),
+                ],
+            ),
+            alt.Chart(rows)
+            .mark_rule(color="#475569", strokeDash=[6, 4])
+            .encode(x=alt.datum(rows["expected_share"].iloc[0])),
+        )
+    rows = pd.DataFrame(call["effects"])
+    unit = next(m["unit"] for m in stats["metrics"] if m["metric"] == rows["metric"].iloc[0])
+    overall = next(
+        m["abs_diff"]
+        for m in stats["metrics"]
+        if m["metric"] == rows["metric"].iloc[0] and m["estimator"] == "raw"
+    )
+    rows["verdict"] = rows["qualifies"].map({True: "root cause", False: "not a cause"})
+    axis = (
+        pp_axis("Treatment − control (95% CI)")
+        if unit == "rate"
+        else alt.Axis(title="Treatment − control (95% CI)", format="+.2f")
+    )
+    scale = alt.Scale(domain=["root cause", "not a cause"], range=["#DC2626", CONTROL_COLOR])
+    y = alt.Y(
+        "segment:N",
+        sort=alt.EncodingSortField("abs_diff", order="descending"),
+        title=None,
+        axis=alt.Axis(labelLimit=240, labelOverlap=False),
+    )
+    tooltip = [
+        "segment",
+        alt.Tooltip("abs_diff:Q", format="+.4f"),
+        alt.Tooltip("q_value:Q", format=".2g", title="BH q"),
+        alt.Tooltip("interaction_q_value:Q", format=".2g", title="BH q vs rest"),
+        alt.Tooltip("complement_abs_diff:Q", format="+.4f", title="effect outside"),
+    ]
+    return alt.layer(
+        alt.Chart(rows)
+        .mark_rule(strokeWidth=4)
+        .encode(
+            y=y,
+            x=alt.X("ci_low:Q", axis=axis),
+            x2="ci_high:Q",
+            color=alt.Color("verdict:N", scale=scale, title=None, legend=alt.Legend(orient="top")),
+            tooltip=tooltip,
+        ),
+        alt.Chart(rows)
+        .mark_point(filled=True, size=90)
+        .encode(y=y, x="abs_diff:Q", color=alt.Color("verdict:N", scale=scale), tooltip=tooltip),
+        alt.Chart(rows).mark_rule(color="#475569").encode(x=alt.datum(0)),
+        alt.Chart(rows).mark_rule(color="#0F172A", strokeDash=[6, 4]).encode(x=alt.datum(overall)),
+    )
+
+
+def _call_title(call: dict) -> str:
+    args = ", ".join(a for a in (call["call"]["metric"], call["call"]["dimension"]) if a)
+    return f"{call['call_id']} · {call['call']['tool']}({args})"
+
+
+def render_investigation(run: dict | None, stats: dict) -> None:
+    if not run:
+        st.info("No investigation yet: run `make analyze`.")
+        return
+    if not run["triggers"]:
+        st.success("Nothing needed explaining: the readout raised no trigger.")
+        return
+    report = run["report"]
+    st.markdown(
+        "**Symptoms investigated:** "
+        + " · ".join(f"{SEVERITY_ICON[t['severity']]} `{t['name']}`" for t in run["triggers"])
+        + f"  \n{len(run['results'])} tool calls in {len(run['rounds'])} round(s), out of a "
+        f"budget of {run['budget']}. The model picks whitelisted tools; it never writes SQL."
+    )
+    if run["root_causes"]:
+        for cause in run["root_causes"]:
+            st.warning(f"🔎 Root cause of `{cause['trigger']}`: **{cause['label']}**")
+    else:
+        st.info(
+            "🔎 No segment explains the symptoms after false-discovery control: they are "
+            "broad-based, so there is nothing to fix in one place."
+        )
+    st.write(report["summary"])
+    st.markdown("**Hypotheses** (each status is checked against the statistics)")
+    st.markdown(
+        "\n".join(
+            f"- {HYPOTHESIS_ICON[h['status']]} **{h['hypothesis_id']} · "
+            f"{h['kind'].replace('_', ' ')}** (`{h['trigger']}`, {h['status']}): {h['statement']}"
+            for h in report["hypotheses"]
+        )
+    )
+    st.markdown("**Recommended actions**")
+    st.markdown("\n".join(f"{i}. {a}" for i, a in enumerate(report["recommended_actions"], 1)))
+
+    calls = {c["call_id"]: c for c in run["results"]}
+    shown = list(dict.fromkeys(c["call_id"] for c in run["root_causes"]))
+    for call_id in shown:
+        st.markdown(f"#### Where it lives: `{_call_title(calls[call_id])}`")
+        st.altair_chart(
+            _segment_chart(calls[call_id], stats),
+            width="stretch",
+            height=120 + 32 * len(calls[call_id]["srm"] or calls[call_id]["effects"]),
+        )
+    st.caption(
+        "A segment counts as a root cause only if its effect is significant after "
+        "Benjamini-Hochberg correction across every test of the run, differs from the rest of the "
+        "traffic, and disappears outside it. Dashed line: the overall effect (or the expected share)."
+    )
+    charted = [c for c in run["results"] if c["srm"] or c["effects"]]
+    with st.expander(f"All tool results ({len(run['results'])} calls)"):
+        choice = st.selectbox(
+            "Tool call", [_call_title(c) for c in charted], key="investigation_call"
+        )
+        picked = next(c for c in charted if _call_title(c) == choice)
+        st.altair_chart(
+            _segment_chart(picked, stats),
+            width="stretch",
+            height=120 + 32 * len(picked["srm"] or picked["effects"]),
+        )
+        for c in run["results"]:
+            if c["quality"]:
+                st.markdown("**Data quality by variant**")
+                st.dataframe(pd.DataFrame(c["quality"]), hide_index=True, width="stretch")
+            if c["stages"]:
+                st.markdown("**Treatment share by pipeline stage**")
+                st.dataframe(pd.DataFrame(c["stages"]), hide_index=True, width="stretch")
+    with st.expander("Plan and validation"):
+        for rnd in run["rounds"]:
+            st.markdown(f"**Round {rnd['round']}** ({rnd['source']}): {rnd['rationale']}")
+            st.markdown(
+                "\n".join(
+                    f"- `{_call_title(calls[cid])}`: {calls[cid]['call']['rationale']}"
+                    for cid in rnd["call_ids"]
+                )
+            )
+        writer = f"`{run['provider']}` · {run['model']}"
+        if run["fallback_used"]:
+            writer += "  \n⚠️ fallback: " + "; ".join(run["fallback_reasons"])
+        st.markdown(f"**Written by:** {writer}")
+        for check in run["checks_passed"]:
+            st.markdown(f"✅ {check}")
+
+
 def render_quality(audit: pd.DataFrame) -> None:
     st.markdown(
         "Every edge case the event generator injects is counted here, and CI asserts each count "
@@ -714,6 +895,7 @@ def main() -> None:
     settings = get_settings()
     db_path, reports = settings.duckdb_path, settings.reports_dir
     stats_path, memo_path = reports / "stats_results.json", reports / "decision_memo.json"
+    investigation_path = reports / "investigation.json"
     if not db_path.exists() or not stats_path.exists():
         st.title("🚚 ETA promise at checkout")
         st.info("No results yet. Run `make seed transform analyze` (or `make all`), then refresh.")
@@ -722,6 +904,11 @@ def main() -> None:
     data = load_warehouse(str(db_path), _mtime(db_path))
     stats = load_json(str(stats_path), _mtime(stats_path))
     readout = load_json(str(memo_path), _mtime(memo_path)) if memo_path.exists() else None
+    investigation = (
+        load_json(str(investigation_path), _mtime(investigation_path))
+        if investigation_path.exists()
+        else None
+    )
 
     render_header(stats, readout, data["summary"])
     tabs = st.tabs(
@@ -731,6 +918,7 @@ def main() -> None:
             "Lift: raw vs CUPED",
             "Guardrails",
             "Reliability",
+            "Investigation",
             "Experiment health",
             "Data quality",
         ]
@@ -746,12 +934,14 @@ def main() -> None:
     with tabs[4]:
         render_reliability(stats)
     with tabs[5]:
-        render_health(stats)
+        render_investigation(investigation, stats)
     with tabs[6]:
+        render_health(stats)
+    with tabs[7]:
         render_quality(data["audit"])
     st.caption(
         f"Warehouse `{db_path.name}` (read-only) · statistics `{stats_path.name}` · "
-        "src/stats_engine.py · src/ai_readout.py"
+        "src/stats_engine.py · src/investigator.py · src/ai_readout.py"
     )
 
 

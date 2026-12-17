@@ -22,7 +22,11 @@ Injected edge cases
     * legacy courier app sending epoch-millisecond timestamps
     * a pre-period extract that ran a day late and leaks experiment-period orders
     * --srm: treatment exposures silently dropped on one Android build (biased, not random)
-    * --cancel-spike: the treatment raises order cancellations
+    * --cancel-spike: the treatment raises cancellations, but only on food orders placed at the
+      dinner peak (17:00-20:59), where restaurants cannot keep the promised window
+
+Each scenario's root cause is recorded under `root_causes` in the manifest, so the AI
+investigation (src/investigator.py) can be graded on whether it finds it.
 
 Every random draw comes from per-component streams spawned from one seed, and draws are made
 unconditionally, so scenario toggles change only the component they target. Same arguments ->
@@ -47,7 +51,7 @@ import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-GENERATOR_VERSION = "1.0.0"
+GENERATOR_VERSION = "1.1.0"
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SEEDS_DIR = REPO_ROOT / "dbt" / "seeds"
 LOG = logging.getLogger("generate_events")
@@ -71,7 +75,11 @@ SRM_BUGGY_APP_VERSION = "8.12.0"
 # Behavioural parameters (minutes, probabilities). Documented in the README.
 BASE_CANCEL_RATE = 0.035
 TREATMENT_CANCEL_UPLIFT = 0.0  # healthy scenario: no true effect on cancellations
-SPIKE_CANCEL_UPLIFT = 0.035
+# --cancel-spike: the badge promises windows restaurants cannot keep at the dinner rush, so
+# treated food orders placed 17:00-20:59 are canceled far more often. Nothing else changes.
+SPIKE_SEGMENT_CANCEL_UPLIFT = 0.20
+DINNER_PEAK_HOURS = (17, 21)  # [start, end) hour of day, event timestamps are market-local
+MS_PER_HOUR = 3_600_000
 FAILED_DELIVERY_RATE = 0.004
 BACKGROUND_USER_SHARE = 0.08
 
@@ -387,9 +395,15 @@ def generate(cfg: ScenarioConfig, out_dir: Path, experiment: Experiment | None =
     m = len(order_owner)
     attrs = _order_attributes(rng_orders, m)
     treated_order = is_treatment[order_owner] & in_experiment[order_owner]
-    cancel_uplift = SPIKE_CANCEL_UPLIFT if cfg.cancel_spike else TREATMENT_CANCEL_UPLIFT
+    hour = (placed // MS_PER_HOUR) % 24
+    dinner_peak = (hour >= DINNER_PEAK_HOURS[0]) & (hour < DINNER_PEAK_HOURS[1])
+    spike_segment = treated_order & (attrs["order_type"] == "food") & dinner_peak
+    cancel_uplift = np.where(
+        spike_segment & cfg.cancel_spike, SPIKE_SEGMENT_CANCEL_UPLIFT, TREATMENT_CANCEL_UPLIFT
+    )
     cancel_draw = rng_orders.random(m)
     canceled = cancel_draw < BASE_CANCEL_RATE + treated_order * cancel_uplift
+    truth["cancel_spike_segment_orders"] = int(spike_segment.sum()) if cfg.cancel_spike else 0
     cancel_ms = placed + np.floor(rng_orders.uniform(1, 15, m) * MS_PER_MIN).astype(np.int64)
 
     # ---- pre-period history (30 days before start)
@@ -656,10 +670,29 @@ def generate(cfg: ScenarioConfig, out_dir: Path, experiment: Experiment | None =
             "user_pre_experiment_history": len(history),
         },
         "ground_truth": dict(sorted(truth.items())),
+        "root_causes": root_causes(cfg),
         "files": {p.relative_to(out_dir).as_posix(): _sha256(p) for p in files},
     }
     (out_dir / "_manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
     return manifest
+
+
+def root_causes(cfg: ScenarioConfig) -> dict[str, dict[str, str]]:
+    """What an investigation should find, keyed by the symptom it explains."""
+    causes: dict[str, dict[str, str]] = {}
+    if cfg.srm:
+        causes["sample_ratio_mismatch"] = {
+            "dimension": "app_version",
+            "segment": SRM_BUGGY_APP_VERSION,
+            "detail": f"{SRM_BUGGY_PLATFORM} {SRM_BUGGY_APP_VERSION} drops treatment exposures",
+        }
+    if cfg.cancel_spike:
+        causes["order_cancel_rate"] = {
+            "dimension": "order_type_x_daypart",
+            "segment": "food:dinner_peak",
+            "detail": "treated food orders placed 17:00-20:59 are canceled more often",
+        }
+    return causes
 
 
 def _clean_outputs(out_dir: Path) -> None:

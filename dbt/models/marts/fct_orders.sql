@@ -7,6 +7,15 @@ select
     o.variant,
     o.placed_at,
     cast(o.placed_at as date)                                   as order_date,
+    hour(o.placed_at)                                           as order_hour,
+    -- Dayparts in market-local time (event timestamps are recorded in local time).
+    case
+        when hour(o.placed_at) between 6 and 10  then 'breakfast'
+        when hour(o.placed_at) between 11 and 13 then 'lunch'
+        when hour(o.placed_at) between 14 and 16 then 'afternoon'
+        when hour(o.placed_at) between 17 and 20 then 'dinner_peak'
+        else 'late_night'
+    end                                                         as daypart,
     o.mins_since_first_exposure,
     o.order_type,
     o.order_status,

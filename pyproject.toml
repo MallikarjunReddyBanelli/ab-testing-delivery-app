@@ -1,7 +1,7 @@
 [project]
 name = "ab-testing-delivery-app"
-version = "1.0.0"
-description = "Experimentation platform for a food & parcel delivery app: deterministic event logs, a dbt + DuckDB warehouse, a statistical engine (CUPED, SRM, delta method) and a grounded AI decision memo."
+version = "1.2.0"
+description = "Experimentation platform for a food & parcel delivery app: deterministic event logs, a dbt + DuckDB warehouse, a statistical engine (CUPED, SRM, delta method, sequential testing, robustness checks), an AI root-cause investigation and a grounded AI decision memo."
 readme = "README.md"
 requires-python = ">=3.12,<3.13"
 authors = [{ name = "Mallikarjun Reddy Banelli" }]

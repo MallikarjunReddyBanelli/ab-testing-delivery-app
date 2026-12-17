@@ -39,7 +39,7 @@ jobs:
       - name: Build warehouse (dbt build, all data tests)
         run: make transform
 
-      - name: Statistics + grounded AI decision memo
+      - name: Statistics, reliability, AI investigation and grounded AI decision memo
         run: make analyze
 
       - name: dbt test + pytest (stats checks, AI evals, dashboard smoke tests)
@@ -53,6 +53,8 @@ jobs:
           path: |
             reports/decision_memo.md
             reports/decision_memo.json
+            reports/investigation.md
+            reports/investigation.json
             reports/stats_results.json
             reports/ai_eval_summary.md
           if-no-files-found: ignore

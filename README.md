@@ -3,7 +3,8 @@
 **An end-to-end experimentation platform for a food & parcel delivery app.** Realistic,
 messy event logs flow into a tested **dbt + DuckDB** warehouse, a **statistics engine**
 (CUPED, SRM, delta method) evaluates the A/B test and then tries to break its own result
-(always-valid sequential tests, bootstrap, placebo, multiple-testing control), an **AI decision
+(always-valid sequential tests, bootstrap, placebo, multiple-testing control), an **AI
+investigation agent** localises the root cause of anything that looks wrong, an **AI decision
 agent** writes a ship / iterate / rollback memo in which every number is re-verified against
 SQL, and a **Streamlit** dashboard puts it in front of executives. Fully local, deterministic,
 zero paid dependencies, one command.
@@ -12,7 +13,7 @@ zero paid dependencies, one command.
 ![python](https://img.shields.io/badge/python-3.12-3776AB)
 ![dbt](https://img.shields.io/badge/dbt--core-1.12-FF694B)
 ![duckdb](https://img.shields.io/badge/DuckDB-2.0-FFF000)
-![tests](https://img.shields.io/badge/tests-121%20dbt%20%2B%20100%20pytest-0F766E)
+![tests](https://img.shields.io/badge/tests-130%20dbt%20%2B%20144%20pytest-0F766E)
 
 ![Executive dashboard: decision banner, KPIs and the validated AI decision memo](docs/assets/dashboard_overview.png)
 
@@ -29,6 +30,14 @@ zero paid dependencies, one command.
   traffic). A win is only shippable if it survives a bootstrap, keeps its sign without CUPED and
   passes a pre-period placebo test; secondary claims are Holm-corrected; a power analysis shows
   the test had 80% power for the effect it was designed for.
+- **An AI investigator that finds causes without fooling itself.** When the readout raises a
+  symptom (failed SRM or placebo, a guardrail move, a lift too good to be true), an agent picks
+  whitelisted tools, never SQL, to localise it. A segment only counts as the cause if it survives
+  Benjamini-Hochberg control across the whole search, differs from the rest of traffic, and the
+  symptom vanishes outside it. Graded against injected ground truth, it pins the broken
+  logging on **Android app 8.12.0** and the cancellation spike on **food orders at the dinner
+  peak**. Where nothing was injected it blames nothing: 0.33% false culprits in simulation,
+  against 14.7% for a naive rule.
 - **Data engineering with ground truth.** The generator injects 14 kinds of real-world mess
   (replays, CDC updates, late-arriving events, epoch timestamps, covariate leakage, ...) and
   records exactly how many rows of each it injected. CI asserts the warehouse removes,
@@ -71,16 +80,16 @@ delivery time and late deliveries, which moved the wrong way but stayed within t
 | Secondary metrics after Holm's correction | 3 of 4 significant (avg order value is not) | ✅ |
 | Power for the planned +1.00 pp lift | 79.94% with CUPED, 70.50% raw (CUPED saves 3.6 days) | ✅ sized correctly |
 
-| Scenario | Command | Injected | What the platform concludes |
-|---|---|---|---|
-| Healthy | `make seed` | +1.0 pp conversion, +0.6 min delivery | **ship** |
-| Broken logging | `make seed SRM=1` | treatment exposures silently dropped on Android 8.12.0, mostly for low-intent users | SRM fails (p < 0.0001), localised to android; the inflated +2.55 pp "lift" is untrustworthy → **iterate** |
-| Cancellation spike | `make seed CANCEL_SPIKE=1` | treatment adds +3.5 pp cancellations | guardrail **breach** (+3.56 pp vs +0.50 pp tolerance) despite the conversion win → **rollback** |
-| No effect | `make seed CONVERSION_LIFT_PP=0` | nothing | +0.21 pp, p = 0.55; detectable effect ≈ 1.00 pp → **iterate** |
+| Scenario | Command | Injected | What the platform concludes | What the AI investigation finds |
+|---|---|---|---|---|
+| Healthy | `make seed` | +1.0 pp conversion, +0.6 min delivery | **ship** | delivery shifts are broad-based: no culprit (4 tool calls) |
+| Broken logging | `make seed SRM=1` | treatment exposures silently dropped on Android 8.12.0, mostly for low-intent users | SRM fails (p < 0.0001) and the pre-period placebo confirms the selection bias (+1.67 pp before launch); the inflated +2.55 pp "lift" is untrustworthy → **iterate** | **app version 8.12.0**: treatment got 43.34% of its users, everyone else is balanced (p = 0.9594); the imbalance predates the pipeline; data quality is not the cause (9 calls) |
+| Cancellation spike | `make seed CANCEL_SPIKE=1` | treated **food orders at the dinner peak** cancel +20 pp more | guardrail **breach** (+2.34 pp vs +0.50 pp tolerance) despite the conversion win; a sequential guardrail would have flagged it on day 3 → **rollback** | **food orders placed at dinner peak**: +19.38 pp, against −0.19 pp everywhere else; found by drilling into order type × daypart in round two (10 calls) |
+| No effect | `make seed CONVERSION_LIFT_PP=0` | nothing | +0.21 pp, p = 0.55, with 80% power for the planned +1 pp → **iterate** | broad-based: no culprit |
 
 <p align="center">
-  <img src="docs/assets/dashboard_srm_blocked.png" width="49%" alt="SRM scenario: decision blocked, imbalance localised to Android">
-  <img src="docs/assets/dashboard_cuped.png" width="49%" alt="Raw vs CUPED confidence intervals">
+  <img src="docs/assets/dashboard_srm_blocked.png" width="49%" alt="SRM scenario: decision blocked and the AI investigation localising the mismatch to app version 8.12.0">
+  <img src="docs/assets/dashboard_investigation.png" width="49%" alt="Cancellation spike: the AI investigation pins the breach on food orders at dinner peak">
 </p>
 
 ## Quickstart
@@ -99,16 +108,18 @@ writer. Individual steps:
 |---|---|
 | `make setup` | `.venv` + the fully pinned, cross-platform lock (`requirements.txt`) |
 | `make seed` | deterministic raw events (Parquet + JSONL) and dbt seed tables |
-| `make transform` | `dbt build`: 15 models + 121 data tests |
-| `make analyze` | statistics + reliability engine, then the validated AI decision memo (`reports/`) |
+| `make transform` | `dbt build`: 16 models + 130 data tests |
+| `make analyze` | statistics + reliability engine, the AI investigation, then the validated AI decision memo (`reports/`) |
+| `make investigate` | re-run only the AI investigation |
 | `make test` | `dbt test` + `pytest` (stats reference checks, AI evals, dashboard smoke tests) |
-| `make eval` | AI evals only; `make eval LIVE=1` also runs them against your configured LLM |
+| `make eval` | AI evals (memo + investigation); `make eval LIVE=1` also runs them against your configured LLM |
 | `make dashboard` | Streamlit app |
 | `make lint` / `make format` | ruff |
 
 To use a real LLM, `cp .env.example .env`, set `LLM_PROVIDER=anthropic` (or `openai` /
-`ollama`) and the key, then run `make analyze`. The memo is still validated, and a model that
-fails validation twice is replaced by the offline writer, with the fallback recorded.
+`ollama`) and the key, then run `make analyze`. The model then plans the investigation and writes
+the report and the memo. All three are still validated, and a model that fails validation twice
+is replaced by the offline playbook / writer, with the fallback recorded.
 
 ## Architecture
 
@@ -142,9 +153,11 @@ flowchart LR
             M1[mart_experiment_summary]
             M3[mart_experiment_daily]
             M2[mart_data_quality_audit]
+            M4[mart_data_quality_by_variant]
         end
     end
     STATS["src/stats_engine.py<br/>z-test · Welch · delta method · CUPED · SRM<br/>+ reliability: mSPRT · bootstrap · placebo · Holm · power"]
+    INV["src/investigator.py<br/>triggers → plan → whitelisted tools → report<br/>BH family · causal-claim validators"]
     AI["src/ai_readout.py<br/>policy → LLM → 5 validators"]
     APP["app/dashboard.py<br/>Streamlit"]
     GEN --> RAW
@@ -157,10 +170,11 @@ flowchart LR
     I2 & I3 --> F1 --> F2 --> M1
     F1 & F2 --> M3
     D2 --> M1
-    RAW -. audited by .-> M2
-    F2 & M3 --> STATS --> AI
+    RAW -. audited by .-> M2 & M4
+    F2 & M3 --> STATS --> INV --> AI
+    F1 & D1 & M4 --> INV
     M1 --> AI
-    M1 & M2 & STATS & AI --> APP
+    M1 & M2 & STATS & INV & AI --> APP
 ```
 
 ### Star schema
@@ -181,6 +195,7 @@ erDiagram
     dim_users {
         varchar user_id PK
         varchar platform
+        varchar app_version
         varchar city
         bigint pre_experiment_orders_30d
         varchar user_segment
@@ -190,6 +205,8 @@ erDiagram
         varchar order_id PK
         varchar user_id FK
         varchar variant_key FK
+        varchar order_type
+        varchar daypart
         double net_order_value
         boolean is_canceled
         double delivery_duration_mins
@@ -209,7 +226,9 @@ erDiagram
 `mart_experiment_summary` rolls `fct_experiment_user_metrics` up to one row per variant for BI
 and the memo. `mart_experiment_daily` is the monitoring view: one row per variant per day,
 cumulative as of that day's end, with the user-level sums of squares and cross-products the
-sequential tests need; its last day reconciles exactly with the summary (a singular test). `mart_data_quality_audit` reads the raw sources next to the cleaned models, so
+sequential tests need; its last day reconciles exactly with the summary (a singular test).
+`mart_data_quality_by_variant` splits the data-quality checks by arm, so the investigation can
+tell a variant-dependent pipeline problem from a real effect; it reconciles with the audit. `mart_data_quality_audit` reads the raw sources next to the cleaned models, so
 every exclusion is traceable. Two dbt **exposures** declare the dashboard and the AI memo as
 downstream consumers.
 
@@ -234,7 +253,8 @@ equals the generator's ground truth in all four scenarios.
 | Epoch-millisecond timestamps from a legacy app | courier_deliveries | parsed with `epoch_ms()` | 5,415 |
 | Duplicate extract rows | user_pre_experiment_history | dedupe on `order_id` | 583 |
 | Pre-period extract leaking experiment-period orders | user_pre_experiment_history | excluded from the CUPED covariate (`< start_at`) | 4,339 |
-| `SRM=1`: treatment exposures dropped on one Android build, skewed to low-intent users | user_exposures | SRM fails and is localised to android, so the decision is blocked | ≈1.6k users |
+| `SRM=1`: treatment exposures dropped on one Android build, skewed to low-intent users | user_exposures | SRM fails, the decision is blocked, the investigation localises it to app version 8.12.0 | ≈1.6k users |
+| `CANCEL_SPIKE=1`: treated food orders at the dinner peak canceled far more often | checkout_orders | guardrail breach blocks shipping; the investigation localises it to food orders at dinner peak | 3,557 orders |
 
 ## Metric definitions
 
@@ -338,11 +358,72 @@ code, in this order:
 A guardrail is **breach** (significant harm ≥ tolerance), **warn** (significant harm within
 tolerance, or a non-significant move past it) or **pass**.
 
+## AI investigation agent
+
+Statistics say *that* something is wrong; the investigation finds *where*. It runs before the
+memo, so the memo can name the cause and target the fix.
+
+```mermaid
+flowchart LR
+    S[stats_results.json] --> T["triggers<br/>SRM · placebo · guardrail warn/breach<br/>lift ≥ 2× planned (Twyman's law)"]
+    T --> P["plan<br/>LLM picks whitelisted tools<br/>(enums: no SQL, no table names)"]
+    P --> PV{"plan validator<br/>arguments · budget · duplicates<br/>every trigger covered"}
+    PV -- pass --> X["execute<br/>deterministic tools on the marts<br/>BH across every test of the run"]
+    PV -- "fail ×2" --> PB[offline playbook] --> X
+    X --> R2{"round 2?"} -- "drill down" --> P
+    R2 -- done --> W["report<br/>hypotheses: supported / refuted / inconclusive"]
+    W --> RV{"report validator<br/>causal claims · coverage<br/>citations · grounding"}
+    RV -- pass --> O["investigation.json / .md<br/>investigation.* tables"]
+    RV -- "fail ×2" --> OR[offline report] --> O
+    O --> M[decision memo]
+```
+
+| Tool (the only things the model can ask for) | What it computes |
+|---|---|
+| `srm_by_dimension(dimension)` | treatment share per segment of a user dimension, χ² inside and **outside** the segment |
+| `segment_effect(metric, dimension)` | effect inside each segment, outside it, and their difference (interaction), by the user-level delta method; per-user linearisation keeps a user's orders in and out of a segment correlated |
+| `effect_trend(metric)` | cumulative daily effect with its always-valid interval, and week-1 vs week-2 exposure cohorts (novelty) |
+| `data_quality_by_variant()` | data-quality rates per arm from `mart_data_quality_by_variant` |
+| `pipeline_stage_balance()` | treatment share before and after the pipeline's exclusions |
+
+Dimensions: platform, app_version, city, user_segment, exposure_week (per user), and order_type,
+daypart, order_type × daypart (per order, for order-level metrics only).
+
+**The root-cause rule.** The search is exploratory, so every segment test of a run is one
+Benjamini-Hochberg family, re-adjusted when round two adds tests. A segment *qualifies* as the
+cause of a metric's change only if
+
+1. its own effect is significant (BH q < α) and the segment is large enough,
+2. it differs from the rest of the traffic (interaction q < α), in the same direction as the
+   overall change and more strongly, and
+3. **the rest of the traffic shows no significant effect of its own**.
+
+Condition 3 mirrors SRM localisation (a segment fails and everyone else passes). Without it, any
+dimension that happens to correlate with the true segment can pass as a culprit: in development,
+Android "explained" the cancellation spike because its users placed slightly more dinner orders.
+In 300 simulations of a real but *uniform* effect, the rule blamed a segment 0.33% of the time,
+against 14.7% for "significant and different" on raw p-values.
+
+**What the validators enforce on the report**, whichever model wrote it:
+
+- a `supported` segment hypothesis must name a segment the statistics flag; claiming any other
+  is rejected as a false discovery, and a qualifying segment cannot be hidden (`refuted`,
+  `inconclusive` or omitted);
+- pipeline, data-quality and novelty claims must match their tool's result, and a hypothesis
+  whose tool never ran must be `inconclusive`;
+- every trigger gets a hypothesis; citations are re-executed read-only; every number is
+  grounded (segment names such as `8.12.0` are allowed literals).
+
+<p align="center">
+  <img src="docs/assets/dashboard_reliability.png" width="49%" alt="Reliability tab: naive vs always-valid intervals by day, peeking false-positive rates">
+  <img src="docs/assets/dashboard_guardrails.png" width="49%" alt="Guardrails tab: delta-method intervals against pre-registered tolerances">
+</p>
+
 ## AI decision agent
 
 ```mermaid
 flowchart LR
-    W[(warehouse)] --> E["evidence pack<br/>157 facts, each = value + display + SQL"]
+    W[(warehouse)] --> E["evidence pack<br/>155-166 facts, each = value + display + SQL"]
     S[stats_results.json] --> P["policy verdict<br/>allowed decisions"]
     E --> L["LLM structured output<br/>Anthropic · OpenAI · Ollama · offline"]
     P --> L
@@ -353,9 +434,11 @@ flowchart LR
 ```
 
 The memo is a strict Pydantic schema: `decision` (ship | iterate | rollback), `headline`,
-`executive_summary`, `reliability_notes`, `guardrail_risks`, `next_steps`, SQL-backed
-`citations` and `confidence`. The reliability notes say whether the result can be trusted, from
-SQL-backed facts on the sequential tests, peeking, the bootstrap, the placebo and power.
+`executive_summary`, `reliability_notes`, `investigation_summary`, `guardrail_risks`,
+`next_steps`, SQL-backed `citations` and `confidence`. The reliability notes say whether the
+result can be trusted, from SQL-backed facts on the sequential tests, peeking, the bootstrap, the
+placebo and power. The investigation summary must name every root cause the investigation found
+and cite at least one `investigation.*` fact (a coverage check).
 Providers use native structured output: Anthropic `messages.parse(output_format=...)`, OpenAI
 `responses.parse(text_format=...)`, Ollama `format=<JSON schema>`. Whatever the model returns
 then goes through five checks:
@@ -368,11 +451,12 @@ then goes through five checks:
 4. **Grounding**: every number in the prose must equal a fact at the precision written.
    Invented integers, rounded-away values and unknown dates are rejected.
 5. **Coverage**: every non-passing guardrail and a failed SRM check must be reported, with the
-   status the statistics engine computed.
+   status the statistics engine computed, and every investigated root cause must be named.
 
 ### AI eval summary
 
-`tests/test_ai_evals.py` (21 evals) and `tests/test_llm_providers.py` (7 contract tests).
+`tests/test_ai_evals.py` (21 memo evals), `tests/test_investigation_evals.py` (27 investigation
+evals) and `tests/test_llm_providers.py` (10 contract tests).
 Last run: **all passed** (see `reports/ai_eval_summary.md` after `make test`).
 
 | Attack or check | Expected behaviour | Result |
@@ -393,6 +477,18 @@ Last run: **all passed** (see `reports/ai_eval_summary.md` after `make test`).
 | Provider timeouts or invalid JSON | fallback to offline, errors logged per attempt | ✅ |
 | Offline writer determinism; schema strict enough for OpenAI | byte-identical output; `additionalProperties: false` and all fields required | ✅ |
 | Anthropic / OpenAI / Ollama wire format (mocked HTTP) | correct structured-output request, response parsed back | ✅ |
+| **Investigation:** injected root cause, SRM and cancellation scenarios | app version 8.12.0; food orders at dinner peak | ✅ 2/2 |
+| **Investigation:** healthy and flat scenarios (guardrail warnings, nothing injected) | no root cause, no flagged segment | ✅ 2/2 |
+| Stored reports re-validated from scratch; facts rebuilt from SQL | identical facts, zero issues | ✅ 4/4 |
+| Memo that omits the root cause | coverage violation | ✅ |
+| Planner calls an unknown tool, or puts `; drop table` in a dimension | schema rejects it before anything runs; fallback; tables intact | ✅ |
+| Planner blows the budget, skips a trigger, splits a per-user metric by an order dimension | plan violations fed back, then fallback | ✅ |
+| SQL in a free-text rationale | inert: rationales are never executed | ✅ |
+| Report cherry-picks a non-qualifying segment / blames an untested one | rejected as a false discovery | ✅ |
+| Report hides the root cause; claims the pipeline caused an SRM that predates it | causal + coverage violations | ✅ |
+| Invented number, forged citation SQL, unknown evidence fact, skipped trigger | grounding / citation / evidence / coverage violations | ✅ |
+| Bad report, then good; provider timeouts | repaired in round two; offline fallback still finds the cause | ✅ |
+| Offline investigation determinism; plan and report schemas strict | byte-identical; strict JSON schema | ✅ |
 
 Live-model evals (`make eval LIVE=1`) run the same scenarios against your configured provider.
 They need an API key or a running Ollama, so they are not part of CI and have not been run for
@@ -400,14 +496,16 @@ this README.
 
 ## Quality gates
 
-- **121 dbt data tests**: uniqueness, not-null, accepted values and relationships on every
-  layer, expression tests, and six singular tests (attribution window, CUPED covariate
+- **130 dbt data tests**: uniqueness, not-null, accepted values and relationships on every
+  layer, expression tests, and seven singular tests (attribution window, CUPED covariate
   leakage, summary ↔ fact reconciliation, delivery timeline order, allocation sums, daily mart
-  cumulative and reconciled).
-- **100 pytest tests**: generator determinism and scenario isolation, exact edge-case accounting,
+  cumulative and reconciled, variant data quality ↔ audit reconciliation).
+- **144 pytest tests**: generator determinism and scenario isolation, exact edge-case accounting,
   statistical reference checks, A/A calibration, sequential-testing guarantees, bootstrap and
-  power calibration, end-to-end scenario outcomes, AI evals, provider contracts, dashboard smoke
-  tests and repo hygiene (no secrets, data or unpinned dependencies tracked).
+  power calibration, investigation statistics (delta method, interaction vs cluster-robust OLS,
+  one BH family, false-culprit calibration), end-to-end scenario outcomes, memo and
+  investigation evals, provider contracts, dashboard smoke tests and repo hygiene (no secrets,
+  data or unpinned dependencies tracked).
 - **CI** ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)): lint, seed, `dbt build`,
   analyze and test on every push, with the readout uploaded as an artifact.
 - **Determinism**: the same seed gives byte-identical raw files (SHA-256 in
@@ -429,13 +527,17 @@ this README.
 │   ├── stats_engine.py            # orchestration -> reports/ + analysis.*
 │   ├── sequential.py              # mSPRT always-valid p-values, confidence sequences, peeking sim
 │   ├── reliability.py             # Holm/BH, bootstrap, placebo, winsorising, power, robustness
+│   ├── investigation_schema.py    # tool / plan / report schemas (enums: the model cannot write SQL)
+│   ├── investigation_tools.py     # whitelisted tools, segment statistics, one BH family
+│   ├── investigator.py            # triggers, plan -> execute -> report loop, validators, playbook
+│   ├── grounding.py               # number grounding + read-only citation re-execution (shared)
 │   ├── decision_policy.py         # thresholds, guardrail classification, hard rules
 │   ├── memo_schema.py             # Pydantic schemas for facts, citations, the memo
 │   ├── llm_providers.py           # Anthropic, OpenAI, Ollama, deterministic offline writer
 │   ├── ai_readout.py              # evidence pack, validators, repair/fallback loop
 │   └── formatting.py              # one number format everywhere (grounding depends on it)
 ├── app/dashboard.py               # Streamlit executive dashboard
-├── config/decision_policy.yml     # alpha, SRM threshold, tolerances, sequential + robustness rules
+├── config/decision_policy.yml     # alpha, SRM threshold, tolerances, sequential, robustness, investigation
 ├── tests/                         # pytest suite (see Quality gates)
 ├── docs/assets/                   # screenshots
 ├── Makefile · requirements.in/.txt · pyproject.toml · .env.example · AGENTS.md
@@ -454,6 +556,12 @@ this README.
 - dbt runs as full refreshes. Incremental models with a reprocessing window for late-arriving
   courier events would be the production step.
 - Live-LLM behaviour is covered by mocked contract tests and opt-in live evals, not by CI.
+- The investigation localises a symptom to the segments its catalog can express (eight
+  dimensions and their order-level cross). Order-level segments split orders, which the
+  treatment could in principle change; they localise a metric's movement rather than estimate a
+  causal effect in a sub-population (user-level segments do both).
+- "Most specific qualifying segment" is a heuristic for naming the cause. The validator
+  guarantees every claimed cause qualifies, not that the model picked the narrowest one.
 
 ## References
 
@@ -464,4 +572,5 @@ this README.
 - Howard, Ramdas, McAuliffe, Sekhon (2021). *Time-uniform, nonparametric, nonasymptotic confidence sequences*.
 - Holm (1979). *A Simple Sequentially Rejective Multiple Test Procedure*.
 - Benjamini, Hochberg (1995). *Controlling the False Discovery Rate*.
+- Kohavi, Tang, Xu (2020), ch. 3: Twyman's law ("any figure that looks interesting or different is usually wrong").
 - Kohavi, Tang, Xu (2020). *Trustworthy Online Controlled Experiments*.

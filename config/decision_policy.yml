@@ -73,3 +73,13 @@ reliability:
   #   placebo:       no "effect" on pre-experiment behaviour (Holm-corrected)
   # The sequential, winsorised and multiple-testing rows are reported but informational.
   ship_requires: [bootstrap, raw_direction, placebo]
+
+investigation:
+  # When the readout raises a symptom (failed SRM or placebo, a guardrail warning or breach, a
+  # primary lift too good to be true), the AI investigator localises its cause with whitelisted
+  # tools. Its segment search is one exploratory family, corrected with Benjamini-Hochberg.
+  max_tool_calls: 16          # across all rounds
+  max_calls_per_round: 12
+  max_rounds: 2               # a sweep, then one drill-down round
+  surprising_lift_multiple: 2.0   # Twyman's law: a lift >= 2x the planned effect gets checked
+  min_segment_size: 300       # users or orders per arm before a segment may count as a cause

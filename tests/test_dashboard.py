@@ -29,6 +29,7 @@ def test_dashboard_renders_the_healthy_readout(monkeypatch, healthy):
         "Lift: raw vs CUPED",
         "Guardrails",
         "Reliability",
+        "Investigation",
         "Experiment health",
         "Data quality",
     ]
@@ -45,6 +46,14 @@ def test_dashboard_surfaces_blocked_decisions(monkeypatch, scenarios, name, bann
     assert not app.exception
     headline = {"srm": "Do not decide yet", "cancel_spike": "Roll back"}[name]
     assert headline in getattr(app, banner)[0].value
+    # Investigation tab: the root cause is called out.
+    cause = {"srm": "app version 8.12.0", "cancel_spike": "dinner peak"}[name]
+    assert any(cause in w.value for w in app.warning)
+
+
+def test_dashboard_says_when_symptoms_are_broad_based(monkeypatch, healthy):
+    app = _run(monkeypatch, healthy)
+    assert any("broad-based" in i.value for i in app.info)
 
 
 def test_dashboard_explains_how_to_get_data(monkeypatch, tmp_path):

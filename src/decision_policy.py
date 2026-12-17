@@ -66,6 +66,14 @@ class ReliabilitySpec(_Strict):
     ship_requires: list[ReliabilityCheck]
 
 
+class InvestigationSpec(_Strict):
+    max_tool_calls: int = Field(ge=1, le=40)
+    max_calls_per_round: int = Field(ge=1, le=40)
+    max_rounds: int = Field(ge=1, le=4)
+    surprising_lift_multiple: float = Field(gt=1)
+    min_segment_size: int = Field(ge=1)
+
+
 class DecisionPolicy(_Strict):
     version: int
     alpha: float = Field(gt=0, lt=1)
@@ -76,6 +84,7 @@ class DecisionPolicy(_Strict):
     multiple_testing: MultipleTestingSpec
     sequential: SequentialSpec
     reliability: ReliabilitySpec
+    investigation: InvestigationSpec
 
     @model_validator(mode="after")
     def _mixing_sd_covers_monitored_metrics(self) -> DecisionPolicy:

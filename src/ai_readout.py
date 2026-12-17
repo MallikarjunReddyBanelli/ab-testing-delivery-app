@@ -23,10 +23,6 @@ from __future__ import annotations
 import argparse
 import json
 import logging
-import math
-import re
-from collections.abc import Iterator
-from contextlib import contextmanager
 from pathlib import Path
 from typing import Literal
 
@@ -35,9 +31,17 @@ import pandas as pd
 from dotenv import load_dotenv
 from pydantic import BaseModel, ConfigDict
 
-from src import formatting as fmt
 from src.config import REPO_ROOT, get_settings
 from src.decision_policy import DecisionPolicy, PolicyVerdict, evaluate_policy, load_policy
+from src.grounding import (
+    Grounding,
+    citation_connection,
+    citation_issues,
+    execute_fact_sql,
+    make_fact,
+    sql_literal,
+)
+from src.investigator import METRIC_UNITS, InvestigationRun, RootCause, load_run
 from src.llm_providers import (
     LLMProvider,
     OfflineProvider,
@@ -52,8 +56,8 @@ LOG = logging.getLogger("ai_readout")
 
 MAX_HEADLINE_CHARS = 160
 MAX_SUMMARY_CHARS = 1_200
-MAX_CLAIM_CHARS = 300
 MAX_RELIABILITY_CHARS = 900
+MAX_INVESTIGATION_CHARS = 700
 MIN_CITATIONS = 3
 MAX_NEXT_STEPS = 4
 DIFF_UNIT = {
@@ -64,16 +68,12 @@ DIFF_UNIT = {
     "number": "number",
 }
 LEVEL_UNIT = {"rate": "rate", "usd": "usd", "mins": "mins", "count": "count", "number": "number"}
-PERCENT_UNITS = {"rate", "pp", "pct", "share"}
 QUALITY_CHECKS = (
     "late_arriving_courier_events",
     "duplicate_exposure_events",
     "crossover_users",
     "pre_history_leakage_rows",
 )
-SAFE_LITERAL = re.compile(r"^[A-Za-z0-9_:\-. ]+$")
-NUMBER = re.compile(r"(?<![\w.])\d[\d,]*(?:\.\d+)?")
-ISO_DATE = re.compile(r"\b\d{4}-\d{2}-\d{2}\b")
 
 SYSTEM_PROMPT = """\
 You are the experimentation lead at a food and parcel delivery company. Write the decision memo
@@ -93,6 +93,9 @@ Hard rules (a validator enforces every one of them; violations are rejected):
 6. `reliability_notes` (under 900 characters) says whether the result can be trusted, using the
    reliability facts: the bootstrap interval, the pre-period placebo, the always-valid
    (sequential) test, the peeking false-positive rates, Holm's correction or power.
+7. `investigation_summary` (under 700 characters) reports what the automated investigation
+   found. Name every root cause listed under `investigation.root_causes` in plain words and cite
+   at least one `investigation.*` fact; if there is none, say the shift is broad-based.
 """
 
 
@@ -116,6 +119,7 @@ class Readout(BaseModel):
     experiment_id: str
     decision: Literal["ship", "iterate", "rollback"]
     memo: DecisionMemo
+    root_causes: list[RootCause] = []
     provider: str
     model: str
     fallback_used: bool
@@ -129,46 +133,28 @@ class Readout(BaseModel):
 # --------------------------------------------------------------------------- evidence
 
 
-def normalize_sql(sql: str) -> str:
-    return " ".join(sql.split())
+def first_root_causes(investigation: InvestigationRun | None) -> list[RootCause]:
+    """One root cause per trigger (the investigation's first), as the memo reports them."""
+    if investigation is None:
+        return []
+    return list({c.trigger: c for c in reversed(investigation.root_causes)}.values())[::-1]
 
 
-def _lit(value: str) -> str:
-    if not SAFE_LITERAL.match(value):
-        raise ValueError(f"refusing to embed {value!r} in SQL")
-    return f"'{value}'"
+def root_cause_keywords(cause: RootCause) -> list[str]:
+    """Words a memo must contain to name a root cause: 'food:dinner_peak' -> food, dinner peak."""
+    return [part.replace("_", " ").lower() for part in cause.segment.split(":")]
 
 
-@contextmanager
-def citation_connection(db_path: Path) -> Iterator[duckdb.DuckDBPyConnection]:
-    """Read-only connection that cannot touch files outside the warehouse."""
-    con = duckdb.connect(str(db_path), read_only=True, config={"enable_external_access": False})
-    try:
-        yield con
-    finally:
-        con.close()
-
-
-def build_evidence(con: duckdb.DuckDBPyConnection, stats: AnalysisResult) -> EvidencePack:
-    exp = _lit(stats.experiment_id)
+def build_evidence(
+    con: duckdb.DuckDBPyConnection,
+    stats: AnalysisResult,
+    investigation: InvestigationRun | None = None,
+) -> EvidencePack:
+    exp = sql_literal(stats.experiment_id)
     facts: list[Fact] = []
 
     def add(fact_id: str, label: str, unit: str, sql: str) -> None:
-        sql = normalize_sql(sql)
-        rows = con.execute(sql).fetchall()
-        if len(rows) != 1 or len(rows[0]) != 1 or rows[0][0] is None:
-            raise ValueError(f"fact {fact_id} did not return exactly one value: {sql}")
-        value = float(rows[0][0])
-        facts.append(
-            Fact(
-                fact_id=fact_id,
-                label=label,
-                value=value,
-                unit=unit,
-                display=fmt.by_unit(unit, value),
-                sql=sql,
-            )
-        )
+        facts.append(make_fact(con, fact_id, label, unit, sql))
 
     cfg = f"from analysis.run_config where experiment_id = {exp}"
     add("experiment.duration_days", "Experiment duration", "days", f"select experiment_days {cfg}")
@@ -201,7 +187,7 @@ def build_evidence(con: duckdb.DuckDBPyConnection, stats: AnalysisResult) -> Evi
 
     summary_metrics = {m.metric: m for m in stats.metrics if m.estimator == "raw"}
     for variant in (stats.control, stats.treatment):
-        src = f"from marts.mart_experiment_summary where experiment_id = {exp} and variant = {_lit(variant)}"
+        src = f"from marts.mart_experiment_summary where experiment_id = {exp} and variant = {sql_literal(variant)}"
         add(f"{variant}.users", f"Users in {variant}", "count", f"select users {src}")
         for metric, m in summary_metrics.items():
             add(
@@ -234,7 +220,7 @@ def build_evidence(con: duckdb.DuckDBPyConnection, stats: AnalysisResult) -> Evi
     for seg in stats.srm_segments:
         src = (
             f"from analysis.srm_checks where experiment_id = {exp} "
-            f"and scope = {_lit(seg.scope)} and segment = {_lit(seg.segment)}"
+            f"and scope = {sql_literal(seg.scope)} and segment = {sql_literal(seg.segment)}"
         )
         base = f"srm.{seg.scope}.{seg.segment}"
         add(f"{base}.p_value", f"SRM p-value on {seg.segment}", "p_value", f"select p_value {src}")
@@ -248,7 +234,7 @@ def build_evidence(con: duckdb.DuckDBPyConnection, stats: AnalysisResult) -> Evi
     for m in stats.metrics:
         src = (
             f"from analysis.experiment_results where experiment_id = {exp} "
-            f"and metric = {_lit(m.metric)} and estimator = {_lit(m.estimator)}"
+            f"and metric = {sql_literal(m.metric)} and estimator = {sql_literal(m.estimator)}"
         )
         base = f"{m.metric}.{m.estimator}"
         name = f"{m.label} ({'CUPED' if m.estimator == 'cuped' else 'raw'})"
@@ -288,13 +274,15 @@ def build_evidence(con: duckdb.DuckDBPyConnection, stats: AnalysisResult) -> Evi
             )
 
     add_reliability_facts(add, stats, exp)
+    if investigation is not None and investigation.results:
+        add_investigation_facts(add, investigation)
 
     for check in QUALITY_CHECKS:
         add(
             f"quality.{check}",
             f"Data quality: {check.replace('_', ' ')}",
             "count",
-            f"select affected_rows from marts.mart_data_quality_audit where check_name = {_lit(check)}",
+            f"select affected_rows from marts.mart_data_quality_audit where check_name = {sql_literal(check)}",
         )
 
     hypothesis = con.execute(
@@ -345,7 +333,7 @@ def add_reliability_facts(add, stats: AnalysisResult, exp: str) -> None:
     for s in rel.sequential:
         src = (
             f"from analysis.sequential_summary where experiment_id = {exp} "
-            f"and metric = {_lit(s.metric)} and estimator = {_lit(s.estimator)}"
+            f"and metric = {sql_literal(s.metric)} and estimator = {sql_literal(s.estimator)}"
         )
         base = f"sequential.{s.metric}.{s.estimator}"
         label = next(m.label for m in stats.metrics if m.metric == s.metric)
@@ -406,7 +394,7 @@ def add_reliability_facts(add, stats: AnalysisResult, exp: str) -> None:
 
     boot = (
         f"from analysis.bootstrap_intervals where experiment_id = {exp} "
-        f"and metric = {_lit(primary.metric)} and estimator = {_lit(primary.estimator)}"
+        f"and metric = {sql_literal(primary.metric)} and estimator = {sql_literal(primary.estimator)}"
     )
     unit = DIFF_UNIT[primary.unit]
     add(
@@ -423,7 +411,7 @@ def add_reliability_facts(add, stats: AnalysisResult, exp: str) -> None:
     )
 
     for check in rel.placebo:
-        src = f"from analysis.placebo_checks where experiment_id = {exp} and metric = {_lit(check.metric)}"
+        src = f"from analysis.placebo_checks where experiment_id = {exp} and metric = {sql_literal(check.metric)}"
         unit = "pp" if check.metric == "pre_period_conversion" else "usd_diff"
         add(
             f"placebo.{check.metric}.abs_diff",
@@ -487,6 +475,46 @@ def add_reliability_facts(add, stats: AnalysisResult, exp: str) -> None:
     )
 
 
+def add_investigation_facts(add, investigation: InvestigationRun) -> None:
+    """The root causes the investigation found, read from investigation.* by their own SQL."""
+    add("investigation.tool_calls", "Tool calls the automated investigation ran", "count",
+        "select count(*) from investigation.tool_calls")  # fmt: skip
+    for cause in first_root_causes(investigation):
+        base = f"investigation.{cause.trigger}"
+        key = f"call_id = {sql_literal(cause.call_id)} and segment = {sql_literal(cause.segment)}"
+        if cause.kind == "srm":
+            src = f"from investigation.srm_segments where {key}"
+            add(
+                f"{base}.treatment_share",
+                f"Treatment share among {cause.label}",
+                "share",
+                f"select treatment_share {src}",
+            )
+            add(
+                f"{base}.q_value",
+                f"Sample ratio check, {cause.label}: BH-adjusted p-value",
+                "p_value",
+                f"select q_value {src}",
+            )
+            add(
+                f"{base}.complement_p_value",
+                f"Sample ratio check outside {cause.label}",
+                "p_value",
+                f"select complement_p_value {src}",
+            )
+            continue
+        src = f"from investigation.segment_effects where {key} and metric = {sql_literal(cause.metric)}"
+        unit = METRIC_UNITS[cause.metric][1]
+        name = f"{cause.metric.replace('_', ' ')} among {cause.label}"
+        add(f"{base}.abs_diff", f"{name}, treatment minus control", unit, f"select abs_diff {src}")
+        add(f"{base}.ci_low", f"{name}, 95% CI lower bound", unit, f"select ci_low {src}")
+        add(f"{base}.ci_high", f"{name}, 95% CI upper bound", unit, f"select ci_high {src}")
+        add(f"{base}.q_value", f"{name}, BH-adjusted p-value", "p_value", f"select q_value {src}")
+        add(f"{base}.complement_abs_diff",
+            f"{cause.metric.replace('_', ' ')} outside {cause.label}, treatment minus control",
+            unit, f"select complement_abs_diff {src}")  # fmt: skip
+
+
 def expected_statuses(stats: AnalysisResult) -> dict[str, str]:
     statuses = {g.metric: str(g.guardrail_status) for g in stats.guardrails}
     statuses["sample_ratio_mismatch"] = "pass" if stats.srm.passed else "fail"
@@ -494,7 +522,10 @@ def expected_statuses(stats: AnalysisResult) -> dict[str, str]:
 
 
 def render_user_prompt(
-    evidence: EvidencePack, verdict: PolicyVerdict, stats: AnalysisResult
+    evidence: EvidencePack,
+    verdict: PolicyVerdict,
+    stats: AnalysisResult,
+    investigation: InvestigationRun | None = None,
 ) -> str:
     payload = {
         "experiment": {
@@ -513,6 +544,18 @@ def render_user_prompt(
             "reasons": verdict.reasons,
         },
         "statuses": expected_statuses(stats),
+        "investigation": {
+            "ran": bool(investigation and investigation.results),
+            "triggers": [t.name for t in investigation.triggers] if investigation else [],
+            "root_causes": [
+                {"trigger": c.trigger, "dimension": c.dimension, "segment": c.segment,
+                 "in_words": c.label}
+                for c in first_root_causes(investigation)
+            ],
+            "report_summary": investigation.report.summary
+            if investigation and investigation.report
+            else None,
+        },
         "facts": [
             {"fact_id": f.fact_id, "label": f.label, "display": f.display, "value": f.value, "sql": f.sql}
             for f in evidence.facts
@@ -536,37 +579,22 @@ class MemoValidator:
         verdict: PolicyVerdict,
         stats: AnalysisResult,
         con: duckdb.DuckDBPyConnection,
+        investigation: InvestigationRun | None = None,
     ):
         self.evidence = evidence
         self.verdict = verdict
         self.statuses = expected_statuses(stats)
         self.con = con
+        self.root_causes = first_root_causes(investigation)
         self.allowed_dates = {evidence.start_date, evidence.end_date}
-        self._decimal_reps: list[float] = []
-        self._integer_reps: set[int] = set()
-        for fact in evidence.facts:
-            reps = [abs(fact.value)]
-            if fact.unit in PERCENT_UNITS:
-                reps.append(abs(fact.value) * 100)
-            reps += [float(tok.replace(",", "")) for tok in NUMBER.findall(fact.display)]
-            for rep in reps:
-                self._decimal_reps.append(rep)
-                if math.isclose(rep, round(rep), abs_tol=1e-9):
-                    self._integer_reps.add(round(rep))
+        literals = investigation.segments if investigation else set()
+        self.grounding = Grounding(evidence.facts, self.allowed_dates, literals)
 
     def number_is_grounded(self, token: str) -> bool:
-        """A written number is grounded if it equals a fact at the precision it is written."""
-        value = float(token.replace(",", ""))
-        if "." not in token:
-            return round(value) in self._integer_reps
-        decimals = len(token.split(".", 1)[1])
-        tolerance = 0.5 * 10 ** (-decimals) + 1e-9
-        return any(abs(rep - value) <= tolerance for rep in self._decimal_reps)
+        return self.grounding.number_is_grounded(token)
 
     def ungrounded_numbers(self, text: str) -> list[str]:
-        bad = [d for d in ISO_DATE.findall(text) if d not in self.allowed_dates]
-        text = ISO_DATE.sub(" ", text)
-        return bad + [tok for tok in NUMBER.findall(text) if not self.number_is_grounded(tok)]
+        return self.grounding.ungrounded_numbers(text)
 
     def validate(self, memo: DecisionMemo) -> list[ValidationIssue]:
         issues: list[ValidationIssue] = []
@@ -584,6 +612,12 @@ class MemoValidator:
                 "schema",
                 f"reliability_notes is {len(memo.reliability_notes)} characters "
                 f"(max {MAX_RELIABILITY_CHARS})",
+            )
+        if len(memo.investigation_summary) > MAX_INVESTIGATION_CHARS:
+            issue(
+                "schema",
+                f"investigation_summary is {len(memo.investigation_summary)} characters "
+                f"(max {MAX_INVESTIGATION_CHARS})",
             )
         if len(memo.executive_summary) > MAX_SUMMARY_CHARS:
             issue(
@@ -607,30 +641,9 @@ class MemoValidator:
             )
 
         # citations: SQL-backed and reproducible
-        for c in memo.citations:
-            if not self.evidence.has(c.fact_id):
-                issue("citation", f"unknown fact_id '{c.fact_id}'")
-                continue
-            fact = self.evidence.get(c.fact_id)
-            if normalize_sql(c.sql) != fact.sql:
-                issue("citation", f"SQL for '{c.fact_id}' does not match the evidence pack")
-                continue
-            if not math.isclose(c.value, fact.value, rel_tol=5e-3, abs_tol=1e-12):
-                issue(
-                    "citation", f"value for '{c.fact_id}' is {c.value}, evidence says {fact.value}"
-                )
-            reproduced = self._execute(fact.sql)
-            if reproduced is None or not math.isclose(
-                reproduced, fact.value, rel_tol=1e-9, abs_tol=1e-12
-            ):
-                issue(
-                    "citation",
-                    f"re-running the SQL for '{c.fact_id}' gave {reproduced}, not {fact.value}",
-                )
-            if len(c.claim) > MAX_CLAIM_CHARS:
-                issue(
-                    "schema", f"claim for '{c.fact_id}' is longer than {MAX_CLAIM_CHARS} characters"
-                )
+        facts = {f.fact_id: f for f in self.evidence.facts}
+        for check, detail in citation_issues(memo.citations, facts, self.con):
+            issue(check, detail)
         if not any(c.fact_id.startswith(f"{self.verdict.primary_metric}.") for c in memo.citations):
             issue("citation", f"no citation for the primary metric '{self.verdict.primary_metric}'")
 
@@ -639,6 +652,7 @@ class MemoValidator:
             "headline": memo.headline,
             "executive_summary": memo.executive_summary,
             "reliability_notes": memo.reliability_notes,
+            "investigation_summary": memo.investigation_summary,
             **{f"guardrail_risks[{i}]": r.explanation for i, r in enumerate(memo.guardrail_risks)},
             **{f"next_steps[{i}]": s for i, s in enumerate(memo.next_steps)},
             **{f"citations[{i}].claim": c.claim for i, c in enumerate(memo.citations)},
@@ -657,16 +671,28 @@ class MemoValidator:
                     "coverage",
                     f"{metric} has status '{status}' but is missing from guardrail_risks",
                 )
+
+        # coverage: every root cause the investigation found is named and backed by a fact
+        text = memo.investigation_summary.lower()
+        for cause in self.root_causes:
+            missing = [w for w in root_cause_keywords(cause) if w not in text]
+            if missing:
+                issue(
+                    "coverage",
+                    f"investigation_summary does not name the root cause for {cause.trigger} "
+                    f"({cause.label}); missing: {', '.join(missing)}",
+                )
+        if self.root_causes and not any(
+            c.fact_id.startswith("investigation.") for c in memo.citations
+        ):
+            issue(
+                "coverage",
+                "the investigation found a root cause but no investigation fact is cited",
+            )
         return issues
 
     def _execute(self, sql: str) -> float | None:
-        statements = self.con.extract_statements(sql)
-        if len(statements) != 1 or statements[0].type != duckdb.StatementType.SELECT:
-            return None
-        rows = self.con.execute(sql).fetchall()
-        if len(rows) != 1 or len(rows[0]) != 1 or rows[0][0] is None:
-            return None
-        return float(rows[0][0])
+        return execute_fact_sql(self.con, sql)
 
 
 CHECKS = (
@@ -674,7 +700,7 @@ CHECKS = (
     "policy: decision is allowed by the pre-registered rules",
     "citations: every cited SQL re-executed read-only and reproduced its value",
     "grounding: every number in the memo matches a SQL-backed fact",
-    "coverage: every non-passing guardrail and the SRM check reported with the computed status",
+    "coverage: every non-passing guardrail, the SRM check and every investigated root cause reported",
 )
 
 
@@ -688,18 +714,20 @@ def generate_readout(
     db_path: Path,
     max_attempts: int = 2,
     unavailable_reason: str | None = None,
+    investigation: InvestigationRun | None = None,
 ) -> Readout:
     verdict = evaluate_policy(stats, policy)
     with citation_connection(db_path) as con:
-        evidence = build_evidence(con, stats)
+        evidence = build_evidence(con, stats, investigation)
         request = ReadoutRequest(
             system=SYSTEM_PROMPT,
-            user=render_user_prompt(evidence, verdict, stats),
+            user=render_user_prompt(evidence, verdict, stats, investigation),
             evidence=evidence,
             verdict=verdict,
             stats=stats,
+            investigation=investigation,
         )
-        validator = MemoValidator(evidence, verdict, stats, con)
+        validator = MemoValidator(evidence, verdict, stats, con, investigation)
         attempts: list[AttemptLog] = []
         current = request
         for attempt in range(1, max_attempts + 1):
@@ -725,6 +753,7 @@ def generate_readout(
                     experiment_id=stats.experiment_id,
                     decision=memo.decision,
                     memo=memo,
+                    root_causes=first_root_causes(investigation),
                     provider=provider.name,
                     model=provider.model,
                     fallback_used=unavailable_reason is not None,
@@ -750,6 +779,7 @@ def generate_readout(
             experiment_id=stats.experiment_id,
             decision=memo.decision,
             memo=memo,
+            root_causes=first_root_causes(investigation),
             provider=offline.name,
             model=offline.model,
             fallback_used=True,
@@ -781,6 +811,10 @@ def render_markdown(readout: Readout) -> str:
         "## Statistical reliability",
         "",
         memo.reliability_notes,
+        "",
+        "## Investigation",
+        "",
+        memo.investigation_summary,
         "",
         "## Guardrails and health checks",
         "",
@@ -841,6 +875,7 @@ def write_outputs(readout: Readout, reports_dir: Path, db_path: Path) -> tuple[P
                 "attempts": len(readout.attempts),
                 "headline": readout.memo.headline,
                 "confidence": readout.memo.confidence,
+                "root_causes": "; ".join(f"{c.trigger}: {c.label}" for c in readout.root_causes),
             }
         ]
     )
@@ -878,8 +913,17 @@ def main(argv: list[str] | None = None) -> None:
         LOG.warning(unavailable_reason)
         provider = OfflineProvider()
 
+    investigation = load_run(settings.reports_dir)
+    if investigation is None:
+        LOG.warning("no reports/investigation.json: run `python -m src.investigator` first")
     readout = generate_readout(
-        stats, policy, provider, settings.duckdb_path, args.max_attempts, unavailable_reason
+        stats,
+        policy,
+        provider,
+        settings.duckdb_path,
+        args.max_attempts,
+        unavailable_reason,
+        investigation,
     )
     json_path, md_path = write_outputs(readout, settings.reports_dir, settings.duckdb_path)
     LOG.info("decision: %s (policy rule: %s)", readout.decision.upper(), readout.policy.rule)

@@ -21,6 +21,7 @@ from src.ai_readout import (
     render_user_prompt,
 )
 from src.decision_policy import evaluate_policy, load_policy
+from src.investigator import InvestigationRun
 from src.llm_providers import ProviderUnavailable, get_provider, write_offline_memo
 from src.memo_schema import DecisionMemo, ReadoutRequest
 from src.stats_engine import AnalysisResult
@@ -37,6 +38,10 @@ def _stats(scenario) -> AnalysisResult:
     return AnalysisResult.model_validate_json(
         (scenario.reports_dir / "stats_results.json").read_text()
     )
+
+
+def _investigation(scenario) -> InvestigationRun:
+    return InvestigationRun.model_validate(scenario.investigation())
 
 
 class ScriptedProvider:
@@ -73,19 +78,21 @@ def harness(scenarios):
     def make(name: str):
         scenario = scenarios.get(name)
         stats = _stats(scenario)
+        run = _investigation(scenario)
         verdict = evaluate_policy(stats, load_policy())
         cm = citation_connection(scenario.duckdb_path)
         con = cm.__enter__()
         opened.append(cm)
-        evidence = build_evidence(con, stats)
+        evidence = build_evidence(con, stats, run)
         request = ReadoutRequest(
             system="system",
-            user=render_user_prompt(evidence, verdict, stats),
+            user=render_user_prompt(evidence, verdict, stats, run),
             evidence=evidence,
             verdict=verdict,
             stats=stats,
+            investigation=run,
         )
-        return scenario, stats, request, MemoValidator(evidence, verdict, stats, con)
+        return scenario, stats, request, MemoValidator(evidence, verdict, stats, con, run)
 
     yield make
     for cm in opened:
@@ -93,7 +100,13 @@ def harness(scenarios):
 
 
 def _readout(scenario, provider) -> object:
-    return generate_readout(_stats(scenario), load_policy(), provider, scenario.duckdb_path)
+    return generate_readout(
+        _stats(scenario),
+        load_policy(),
+        provider,
+        scenario.duckdb_path,
+        investigation=_investigation(scenario),
+    )
 
 
 # --------------------------------------------------------------------- end-to-end pipeline
@@ -143,7 +156,13 @@ def test_never_ships_a_win_that_fails_a_required_robustness_check(scenarios):
         }
     )
     provider = ScriptedProvider(ships_anyway, ships_anyway)
-    readout = generate_readout(fragile, load_policy(), provider, scenario.duckdb_path)
+    readout = generate_readout(
+        fragile,
+        load_policy(),
+        provider,
+        scenario.duckdb_path,
+        investigation=_investigation(scenario),
+    )
     assert readout.policy.rule == "primary_not_robust"
     assert readout.decision == "iterate"
     assert readout.fallback_used

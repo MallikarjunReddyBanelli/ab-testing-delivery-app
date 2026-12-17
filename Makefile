@@ -23,7 +23,7 @@ DBT_FLAGS := --project-dir dbt --profiles-dir dbt
 GEN_FLAGS := --seed $(SEED) --users $(USERS) --conversion-lift-pp $(CONVERSION_LIFT_PP) \
              $(if $(filter 1 true,$(SRM)),--srm) $(if $(filter 1 true,$(CANCEL_SPIKE)),--cancel-spike)
 
-.PHONY: help setup lock seed transform analyze test eval lint format dashboard all clean
+.PHONY: help setup lock seed transform analyze investigate test eval lint format dashboard all clean
 
 help: ## list targets
 	@grep -E '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) | \
@@ -50,16 +50,21 @@ transform: setup ## dbt build: staging -> intermediate -> marts, with every data
 	@mkdir -p "$(dir $(DUCKDB_PATH))"
 	$(DBT) build $(DBT_FLAGS)
 
-analyze: setup ## statistics engine + grounded AI decision memo -> reports/ and analysis.*
+analyze: setup ## statistics + reliability, AI investigation, grounded AI memo -> reports/
 	$(BIN)/python -m src.stats_engine
+	$(BIN)/python -m src.investigator
 	$(BIN)/python -m src.ai_readout
+
+investigate: setup ## re-run only the AI investigation (after `make analyze`)
+	$(BIN)/python -m src.investigator
 
 test: setup ## dbt data tests on the warehouse, then the pytest suite
 	$(DBT) test $(DBT_FLAGS)
 	$(BIN)/pytest
 
-eval: setup ## AI decision-agent evals only; add LIVE=1 to also run them against $$LLM_PROVIDER
-	$(BIN)/pytest tests/test_ai_evals.py $(if $(filter 1 true,$(LIVE)),-m "live or not live")
+eval: setup ## AI agent evals (memo + investigation); LIVE=1 also runs them against $$LLM_PROVIDER
+	$(BIN)/pytest tests/test_ai_evals.py tests/test_investigation_evals.py \
+		$(if $(filter 1 true,$(LIVE)),-m "live or not live")
 
 lint: setup ## ruff lint and format check
 	$(BIN)/ruff check .
@@ -72,7 +77,7 @@ format: setup ## auto-fix lint and formatting
 dashboard: setup ## launch the Streamlit dashboard on http://localhost:8501
 	$(BIN)/streamlit run app/dashboard.py
 
-all: seed transform analyze test dashboard ## generate -> dbt build -> stats + AI memo -> tests -> dashboard
+all: seed transform analyze test dashboard ## generate -> dbt build -> stats -> AI investigation + memo -> tests -> dashboard
 
 clean: ## delete generated data, the warehouse, reports and dbt artifacts
 	rm -rf data reports dbt/target dbt/logs

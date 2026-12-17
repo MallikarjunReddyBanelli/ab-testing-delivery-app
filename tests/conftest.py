@@ -75,6 +75,9 @@ class Scenario:
     def readout(self) -> dict:
         return json.loads((self.reports_dir / "decision_memo.json").read_text())
 
+    def investigation(self) -> dict:
+        return json.loads((self.reports_dir / "investigation.json").read_text())
+
     def metric(self, name: str, estimator: str = "raw") -> dict:
         for m in self.stats()["metrics"]:
             if m["metric"] == name and m["estimator"] == estimator:
@@ -122,6 +125,7 @@ def build_scenario(name: str, root: Path) -> Scenario:
     scenario.duckdb_path.parent.mkdir(parents=True, exist_ok=True)
     run_dbt(scenario, "build")
     run_module(scenario, "src.stats_engine")
+    run_module(scenario, "src.investigator")
     run_module(scenario, "src.ai_readout")
     return scenario
 
@@ -159,8 +163,11 @@ _EVAL_RESULTS: list[tuple[str, str]] = []
 
 
 def pytest_runtest_logreport(report: pytest.TestReport) -> None:
-    if report.when == "call" and "test_ai_evals.py" in report.nodeid:
-        _EVAL_RESULTS.append((report.nodeid.split("::", 1)[1], report.outcome))
+    if report.when == "call" and (
+        "test_ai_evals.py" in report.nodeid or "test_investigation_evals.py" in report.nodeid
+    ):
+        module = report.nodeid.split("::", 1)[0].rsplit("/", 1)[-1].removesuffix(".py")
+        _EVAL_RESULTS.append((f"{module}::{report.nodeid.split('::', 1)[1]}", report.outcome))
 
 
 def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:

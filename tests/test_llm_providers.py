@@ -12,14 +12,18 @@ import anthropic
 import httpx2
 import openai
 import pytest
+from pydantic import ValidationError
 
 from src.ai_readout import build_evidence, citation_connection, render_user_prompt
 from src.decision_policy import evaluate_policy, load_policy
+from src.investigation_schema import InvestigationPlan, StructuredRequest, ToolCall
+from src.investigator import InvestigationRun
 from src.llm_providers import (
     AnthropicProvider,
     OfflineProvider,
     OllamaProvider,
     OpenAIProvider,
+    ProviderError,
     ProviderUnavailable,
     get_provider,
     write_offline_memo,
@@ -33,15 +37,17 @@ def request_and_memo(healthy):
     stats = AnalysisResult.model_validate_json(
         (healthy.reports_dir / "stats_results.json").read_text()
     )
+    run = InvestigationRun.model_validate(healthy.investigation())
     verdict = evaluate_policy(stats, load_policy())
     with citation_connection(healthy.duckdb_path) as con:
-        evidence = build_evidence(con, stats)
+        evidence = build_evidence(con, stats, run)
     request = ReadoutRequest(
         system="You write decision memos.",
-        user=render_user_prompt(evidence, verdict, stats),
+        user=render_user_prompt(evidence, verdict, stats, run),
         evidence=evidence,
         verdict=verdict,
         stats=stats,
+        investigation=run,
     )
     return request, write_offline_memo(request)
 
@@ -155,6 +161,70 @@ def test_ollama_provider_sends_the_schema_as_format(request_and_memo):
     assert seen["body"]["format"]["title"] == "DecisionMemo"
     assert seen["body"]["options"]["temperature"] == 0
     assert seen["body"]["stream"] is False
+
+
+PLAN = InvestigationPlan(
+    calls=[
+        ToolCall(
+            tool="segment_effect",
+            metric="order_cancel_rate",
+            dimension="daypart",
+            rationale="Is it tied to a time of day?",
+        )
+    ],
+    done=False,
+    rationale="Localise the breach.",
+)
+
+
+def test_anthropic_complete_returns_any_structured_schema():
+    seen = {}
+
+    def handler(http_request: httpx2.Request) -> httpx2.Response:
+        seen["body"] = json.loads(http_request.content)
+        return httpx2.Response(
+            200,
+            json={
+                "id": "msg_test",
+                "type": "message",
+                "role": "assistant",
+                "model": "claude-sonnet-5-5",
+                "content": [{"type": "text", "text": PLAN.model_dump_json()}],
+                "stop_reason": "end_turn",
+                "stop_sequence": None,
+                "usage": {"input_tokens": 10, "output_tokens": 20},
+            },
+        )
+
+    client = anthropic.Anthropic(api_key="test-key", http_client=_mock_client(handler))
+    request = StructuredRequest("You investigate.", "Plan round 1.", InvestigationPlan)
+    assert AnthropicProvider(client=client).complete(request) == PLAN
+    schema = seen["body"]["output_config"]["format"]["schema"]
+    assert {"calls", "done", "rationale"} <= set(schema["properties"])
+
+
+def test_ollama_complete_rejects_a_tool_outside_the_catalog():
+    bad = PLAN.model_dump()
+    bad["calls"][0]["tool"] = "run_sql"
+
+    def handler(http_request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(
+            200,
+            json={
+                "model": "llama3.1",
+                "message": {"role": "assistant", "content": json.dumps(bad)},
+                "done": True,
+            },
+        )
+
+    provider = OllamaProvider(host="http://ollama.test", client=_mock_client(handler))
+    with pytest.raises(ValidationError):
+        provider.complete(StructuredRequest("s", "u", InvestigationPlan))
+
+
+def test_offline_provider_has_no_free_form_completion():
+    with pytest.raises(ProviderError):
+        OfflineProvider().complete(StructuredRequest("s", "u", InvestigationPlan))
 
 
 def test_ollama_unreachable_is_reported_as_unavailable(request_and_memo):

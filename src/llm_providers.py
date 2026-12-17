@@ -6,18 +6,23 @@
 * offline:   a deterministic writer that needs no network or key. It is the default, the
              fallback whenever an LLM fails validation, and the reference the evals compare to.
 
-Every provider returns a parsed `DecisionMemo`; the validator in src/ai_readout.py then checks
-the content (policy, citations, grounding) independently of which model wrote it.
+Every provider returns a parsed `DecisionMemo` from `generate()`, and any other schema (the
+investigation's plans and reports) from `complete()`. Validators then check the content
+(policy, citations, grounding) independently of which model wrote it.
 """
 
 from __future__ import annotations
 
 import os
-from typing import Any, Protocol
+from typing import Any, Protocol, TypeVar
 
 import httpx2
+from pydantic import BaseModel
 
+from src.investigation_schema import StructuredRequest
 from src.memo_schema import Citation, DecisionMemo, EvidencePack, GuardrailRisk, ReadoutRequest
+
+T = TypeVar("T", bound=BaseModel)
 
 DEFAULT_MODELS = {
     "anthropic": "claude-sonnet-5-5",
@@ -41,6 +46,8 @@ class LLMProvider(Protocol):
 
     def generate(self, request: ReadoutRequest) -> DecisionMemo: ...
 
+    def complete(self, request: StructuredRequest) -> BaseModel: ...
+
 
 # --------------------------------------------------------------------------- hosted LLMs
 
@@ -60,17 +67,23 @@ class AnthropicProvider:
         self._client = client
 
     def generate(self, request: ReadoutRequest) -> DecisionMemo:
+        return self._parse(request.system, request.user, DecisionMemo)
+
+    def complete(self, request: StructuredRequest) -> BaseModel:
+        return self._parse(request.system, request.user, request.schema)
+
+    def _parse(self, system: str, user: str, schema: type[T]) -> T:
         response = self._client.messages.parse(
             model=self.model,
-            max_tokens=4096,
-            system=request.system,
-            messages=[{"role": "user", "content": request.user}],
-            output_format=DecisionMemo,
+            max_tokens=8192,
+            system=system,
+            messages=[{"role": "user", "content": user}],
+            output_format=schema,
         )
-        memo = response.parsed_output
-        if memo is None:
+        parsed = response.parsed_output
+        if parsed is None:
             raise ProviderError(f"no structured output (stop_reason={response.stop_reason})")
-        return memo
+        return parsed
 
 
 class OpenAIProvider:
@@ -88,16 +101,22 @@ class OpenAIProvider:
         self._client = client
 
     def generate(self, request: ReadoutRequest) -> DecisionMemo:
+        return self._parse(request.system, request.user, DecisionMemo)
+
+    def complete(self, request: StructuredRequest) -> BaseModel:
+        return self._parse(request.system, request.user, request.schema)
+
+    def _parse(self, system: str, user: str, schema: type[T]) -> T:
         response = self._client.responses.parse(
             model=self.model,
-            instructions=request.system,
-            input=request.user,
-            text_format=DecisionMemo,
+            instructions=system,
+            input=user,
+            text_format=schema,
         )
-        memo = response.output_parsed
-        if memo is None:
+        parsed = response.output_parsed
+        if parsed is None:
             raise ProviderError("no structured output in the response")
-        return memo
+        return parsed
 
 
 class OllamaProvider:
@@ -115,14 +134,20 @@ class OllamaProvider:
         self._client = client or httpx2.Client(timeout=timeout)
 
     def generate(self, request: ReadoutRequest) -> DecisionMemo:
+        return self._parse(request.system, request.user, DecisionMemo)
+
+    def complete(self, request: StructuredRequest) -> BaseModel:
+        return self._parse(request.system, request.user, request.schema)
+
+    def _parse(self, system: str, user: str, schema: type[T]) -> T:
         payload = {
             "model": self.model,
             "stream": False,
-            "format": DecisionMemo.model_json_schema(),
+            "format": schema.model_json_schema(),
             "options": {"temperature": 0},
             "messages": [
-                {"role": "system", "content": request.system},
-                {"role": "user", "content": request.user},
+                {"role": "system", "content": system},
+                {"role": "user", "content": user},
             ],
         }
         try:
@@ -130,7 +155,7 @@ class OllamaProvider:
         except httpx2.ConnectError as exc:
             raise ProviderUnavailable(f"Ollama is not reachable at {self.host}") from exc
         response.raise_for_status()
-        return DecisionMemo.model_validate_json(response.json()["message"]["content"])
+        return schema.model_validate_json(response.json()["message"]["content"])
 
 
 # --------------------------------------------------------------------------- offline writer
@@ -146,6 +171,12 @@ class OfflineProvider:
 
     def generate(self, request: ReadoutRequest) -> DecisionMemo:
         return write_offline_memo(request)
+
+    def complete(self, request: StructuredRequest) -> BaseModel:
+        raise ProviderError(
+            "the offline provider has no free-form completion; the investigator uses its "
+            "deterministic playbook instead"
+        )
 
 
 CONSEQUENCES = {
@@ -199,6 +230,7 @@ def write_offline_memo(request: ReadoutRequest) -> DecisionMemo:
 
     cite = [f"{key}.abs_diff", f"{key}.p_value", f"{c}.{pm}", f"{t}.{pm}", "srm.p_value"]
     failing_segments = [s for s in stats.srm_segments if not s.passed]
+    causes = {cause.trigger: cause for cause in _root_causes(request)}
 
     if verdict.rule == "srm_failed":
         seg_text = "The imbalance is not concentrated in a single platform."
@@ -223,8 +255,12 @@ def write_offline_memo(request: ReadoutRequest) -> DecisionMemo:
             f"conversion lift of {d(f'{pm}.raw.abs_diff')} cannot be trusted. Fix the logging, "
             "confirm the split with an A/A test, and re-run before deciding."
         )
+        srm_cause = causes.get("sample_ratio_mismatch")
         next_steps = [
-            "Find and fix the exposure-logging fault, starting with the platform where the "
+            f"Fix the exposure logging on {srm_cause.label}, which the investigation isolated as "
+            "the source of the mismatch."
+            if srm_cause
+            else "Find and fix the exposure-logging fault, starting with the platform where the "
             "imbalance is concentrated.",
             "Run an A/A test to confirm the traffic split is clean.",
             "Re-run the experiment with the fixed logging, then decide.",
@@ -250,10 +286,14 @@ def write_offline_memo(request: ReadoutRequest) -> DecisionMemo:
             f"{CONSEQUENCES[breach]} The sample ratio check passed ({p('srm.p_value')}), so the "
             "harm is real, not a logging artefact."
         )
+        breach_cause = causes.get(breach)
         next_steps = [
             "Turn the ETA-promise badge off for all users.",
-            f"Investigate why the promise raises {lower_first(labels[breach])}, for example promised "
-            "windows that couriers cannot meet.",
+            f"Make the promised window capacity-aware for {breach_cause.label}, where the "
+            "investigation localised the harm, before re-testing."
+            if breach_cause
+            else f"Investigate why the promise raises {lower_first(labels[breach])}, for example "
+            "promised windows that couriers cannot meet.",
             "Redesign the treatment and re-test it against the same guardrails.",
         ]
         cite += [
@@ -384,6 +424,8 @@ def write_offline_memo(request: ReadoutRequest) -> DecisionMemo:
     )
     notes, note_facts = reliability_notes(request, d, p)
     cite += note_facts
+    findings, finding_facts = investigation_summary(request, d, p, labels_all(stats))
+    cite += finding_facts
     citations = [_citation(ev, fact_id) for fact_id in dict.fromkeys(cite)]
     return DecisionMemo(
         decision=verdict.recommended,
@@ -391,10 +433,76 @@ def write_offline_memo(request: ReadoutRequest) -> DecisionMemo:
         executive_summary=summary,
         guardrail_risks=risks,
         reliability_notes=notes,
+        investigation_summary=findings,
         next_steps=next_steps,
         citations=citations,
         confidence=confidence,
     )
+
+
+def _root_causes(request: ReadoutRequest) -> list:
+    """One root cause per trigger, the investigation's first (mirrors ai_readout)."""
+    run = request.investigation
+    if run is None:
+        return []
+    return list({c.trigger: c for c in reversed(run.root_causes)}.values())[::-1]
+
+
+def labels_all(stats) -> dict[str, str]:
+    return {m.metric: m.label for m in stats.metrics}
+
+
+def investigation_summary(request: ReadoutRequest, d, p, labels: dict[str, str]):
+    """The memo's account of the automated investigation, and the facts it rests on."""
+    run = request.investigation
+    ev = request.evidence
+    if run is None or not run.triggers or not ev.has("investigation.tool_calls"):
+        return "No investigation was triggered: nothing in the readout needed explaining.", []
+
+    def q(fact_id: str) -> str:
+        shown = d(fact_id)
+        return f"q < {shown[1:]}" if shown.startswith("<") else f"q = {shown}"
+
+    facts = ["investigation.tool_calls"]
+    found = []
+    for cause in _root_causes(request):
+        base = f"investigation.{cause.trigger}"
+        if cause.kind == "srm":
+            found.append(
+                f"localised the sample ratio mismatch to {cause.label}: treatment received "
+                f"{d(f'{base}.treatment_share')} of its users ({q(f'{base}.q_value')}), while "
+                f"all other traffic is balanced ({p(f'{base}.complement_p_value')})"
+            )
+            facts += [f"{base}.treatment_share", f"{base}.q_value", f"{base}.complement_p_value"]
+        else:
+            found.append(
+                f"traced the {labels[cause.metric].lower()} change to {cause.label}: "
+                f"{d(f'{base}.abs_diff')} (95% CI {d(f'{base}.ci_low')} to {d(f'{base}.ci_high')}, "
+                f"{q(f'{base}.q_value')}), against {d(f'{base}.complement_abs_diff')} everywhere "
+                "else"
+            )
+            facts += [f"{base}.abs_diff", f"{base}.q_value", f"{base}.complement_abs_diff"]
+    explained = {c.trigger for c in _root_causes(request)}
+    broad = [
+        labels[t.metric].lower()
+        for t in run.triggers
+        if t.metric and t.name not in explained and t.name != "primary_lift"
+    ]
+    calls = d("investigation.tool_calls")
+    if found:
+        text = f"The automated investigation ({calls} tool calls) " + "; it ".join(found) + "."
+        if broad:
+            text += (
+                f" {' and '.join(broad).capitalize()} moved broadly, with no segment standing out "
+                "after false-discovery control."
+            )
+    else:
+        symptoms = " and ".join(broad) or "the flagged symptoms"
+        text = (
+            f"The automated investigation ran {calls} tool calls on {symptoms} and found no "
+            "segment that stands out after false-discovery control: the shift is broad-based."
+        )
+    return text, facts
 
 
 def reliability_notes(request: ReadoutRequest, d, p) -> tuple[str, list[str]]:

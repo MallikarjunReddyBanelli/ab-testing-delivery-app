@@ -8,7 +8,7 @@ different keyword subsets); those limits are enforced by the validator in src/ai
 from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -98,6 +98,13 @@ class DecisionMemo(BaseModel):
             "or power, with numbers copied from facts. Under 900 characters."
         )
     )
+    investigation_summary: str = Field(
+        description=(
+            "One or two sentences on what the automated investigation found. Name every root "
+            "cause it identified; if it found none, say the shift is broad-based. Under 700 "
+            "characters."
+        )
+    )
     next_steps: list[str] = Field(description="One to four concrete next steps.")
     citations: list[Citation] = Field(description="At least three facts backing the memo.")
     confidence: Literal["high", "medium", "low"]
@@ -114,6 +121,7 @@ class ReadoutRequest:
     verdict: PolicyVerdict
     stats: AnalysisResult
     repair_feedback: tuple[str, ...] = field(default_factory=tuple)
+    investigation: Any = None  # src.investigator.InvestigationRun, when one ran
 
     def with_repair(self, issues: list[str]) -> ReadoutRequest:
         feedback = (

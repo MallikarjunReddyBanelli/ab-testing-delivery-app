@@ -32,3 +32,21 @@ exposures:
       - ref('fct_experiment_user_metrics')
     owner:
       name: Mallikarjun Reddy Banelli
+
+  - name: ai_investigation
+    label: AI investigation agent
+    type: application
+    maturity: high
+    description: >
+      src/investigator.py localises the readout's symptoms (SRM, placebo, guardrail moves,
+      surprising lifts) with whitelisted tools over these models, BH-corrected as one family,
+      and writes a validated root-cause report to the `investigation` schema.
+    depends_on:
+      - ref('fct_experiment_user_metrics')
+      - ref('fct_orders')
+      - ref('dim_users')
+      - ref('dim_experiment_variants')
+      - ref('mart_data_quality_by_variant')
+      - ref('int_experiment_assignments')
+    owner:
+      name: Mallikarjun Reddy Banelli
