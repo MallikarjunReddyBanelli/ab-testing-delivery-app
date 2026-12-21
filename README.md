@@ -1,60 +1,64 @@
 # ab-testing-delivery-app
 
-**An end-to-end experimentation platform for a food & parcel delivery app.** Realistic,
-messy event logs flow into a tested **dbt + DuckDB** warehouse, a **statistics engine**
-(CUPED, SRM, delta method) evaluates the A/B test and then tries to break its own result
-(always-valid sequential tests, bootstrap, placebo, multiple-testing control), an **AI
-investigation agent** localises the root cause of anything that looks wrong, an **AI decision
-agent** writes a ship / iterate / rollback memo in which every number is re-verified against
-SQL, and a **Streamlit** dashboard puts it in front of executives. Fully local, deterministic,
-zero paid dependencies, one command.
+An A/B test readout for a delivery app, built end to end on one machine. A seeded generator
+writes four raw event feeds with known defects. dbt on DuckDB turns them into a user-level
+fact. A Python engine tests the experiment and then re-tests its own result. A Streamlit app
+shows the decision. Two LLM steps sit on top: an investigation of whatever looks wrong, and a
+ship / iterate / rollback memo. Both run offline by default, and neither can state a number
+that is not in the warehouse.
+
+The data is synthetic and there is one experiment with two arms. What the repo is meant to
+show is the plumbing between the parts: what each layer promises the next, and what happens
+when a promise is broken. `make all` runs everything; [Known limits](#known-limits) lists
+what it does not do.
 
 [![ci](https://github.com/MallikarjunReddyBanelli/ab-testing-delivery-app/actions/workflows/ci.yml/badge.svg)](https://github.com/MallikarjunReddyBanelli/ab-testing-delivery-app/actions/workflows/ci.yml)
 ![python](https://img.shields.io/badge/python-3.12-3776AB)
 ![dbt](https://img.shields.io/badge/dbt--core-1.12-FF694B)
 ![duckdb](https://img.shields.io/badge/DuckDB-2.0-FFF000)
-![tests](https://img.shields.io/badge/tests-130%20dbt%20%2B%20144%20pytest-0F766E)
 
 ![Executive dashboard: decision banner, KPIs and the validated AI decision memo](docs/assets/dashboard_overview.png)
 
 ## Why I built this
 
-Most A/B testing projects end with a t-test on a clean CSV. Real experiments break in messier
-ways: events arrive late or twice, one app version silently stops logging, a win on the main
-metric hides harm on a guardrail, and people check the dashboard every morning until something
-looks significant. I wanted to build the whole lifecycle end to end, from raw event logs to a
-decision a product team can act on, and to make every step testable, including the parts that
-use an LLM.
+I wanted one project that takes an experiment from raw events to a decision, with every step
+testable, including the steps that use an LLM. It is built around the ways real readouts go
+wrong: events arrive late or twice, one app version stops logging for one arm, a win on the
+primary metric hides harm on a guardrail, and a team checks the dashboard every morning until
+something is significant.
 
-## Highlights
+## What is in it
 
-- **Trustworthy experimentation, not just a t-test.** Inference runs at the randomisation
-  unit (the user). Order-level guardrails use the delta method so clustered orders don't fake
-  significance. CUPED cuts variance by 20% on conversion and 37% on order value. A sample ratio
-  mismatch check (overall and per platform) blocks any decision when assignment is broken.
-  Every estimator is checked against statsmodels/SciPy and calibrated by A/A simulation.
-- **Statistically reliable, not just significant.** The experiment can be checked every day:
-  an always-valid sequential test (mSPRT) keeps the false-positive rate at 0.81% under daily
-  peeking, where a naive daily z-test reaches 19.37% (10,000 A/A simulations on this test's own
-  traffic). A win is only shippable if it survives a bootstrap, keeps its sign without CUPED and
-  passes a pre-period placebo test; secondary claims are Holm-corrected; a power analysis shows
-  the test had 80% power for the effect it was designed for.
-- **An AI investigator that finds causes without fooling itself.** When the readout raises a
-  symptom (failed SRM or placebo, a guardrail move, a lift too good to be true), an agent picks
-  whitelisted tools, never SQL, to localise it. A segment only counts as the cause if it survives
-  Benjamini-Hochberg control across the whole search, differs from the rest of traffic, and the
-  symptom vanishes outside it. Graded against injected ground truth, it pins the broken
-  logging on **Android app 8.12.0** and the cancellation spike on **food orders at the dinner
-  peak**. Where nothing was injected it blames nothing: 0.33% false culprits in simulation,
-  against 14.7% for a naive rule.
-- **Data engineering with ground truth.** The generator injects 14 kinds of real-world mess
-  (replays, CDC updates, late-arriving events, epoch timestamps, covariate leakage, ...) and
-  records exactly how many rows of each it injected. CI asserts the warehouse removes,
-  excludes or repairs **exactly** that many: no more, no fewer.
-- **An AI agent that cannot make things up.** Hard rules decide which decisions are allowed
-  (never ship on a failed SRM check or a guardrail breach). Every number in the memo must match a
-  SQL-backed fact, and every citation is re-executed against the warehouse. Adversarial evals
-  try to make it lie and must be caught.
+- **Inference.** Tests run at the randomisation unit (the user). Order-level guardrails use the
+  delta method, so several orders from one user are not counted as independent. CUPED cuts
+  variance by 20% on conversion and 37% on order value. A sample ratio mismatch check (overall
+  and per platform) blocks any decision when assignment is broken. Every estimator is checked
+  against statsmodels/SciPy and calibrated by A/A simulation.
+- **Reliability checks.** The experiment can be checked every day: an always-valid sequential
+  test (mSPRT) keeps the false-positive rate at 0.81% under daily peeking, where a naive daily
+  z-test reaches 19.37% (10,000 A/A simulations on this test's own traffic). A win can only
+  ship if it survives a bootstrap, keeps its sign without CUPED and passes a pre-period placebo
+  test. Secondary claims are Holm-corrected. A power analysis shows the test had 80% power for
+  the effect it was designed for.
+- **Investigation.** When the readout raises a symptom (failed SRM or placebo, a guardrail
+  move, a lift too good to be true), an agent picks whitelisted tools, never SQL, to localise
+  it. A segment only counts as the cause if it survives Benjamini-Hochberg control across the
+  whole search, differs from the rest of traffic, and the symptom vanishes outside it. Graded
+  against injected ground truth, it pins the broken logging on Android app 8.12.0 and the
+  cancellation spike on food orders in the 17:00-20:59 band. Where nothing was injected it
+  blames nothing: 0.33% false culprits in simulation, against 14.7% for a naive rule.
+- **Data engineering.** The generator injects 14 kinds of defect (replays, CDC updates,
+  late-arriving events, epoch timestamps, covariate leakage, ...) and records how many rows of
+  each it injected. CI asserts the warehouse removes, excludes or repairs exactly that many.
+  Both hand-offs have a contract: files to dbt (declared source schemas, checked against the
+  files) and marts to Python (enforced dbt contracts).
+- **Decision memo.** Hard rules decide which decisions are allowed (never ship on a failed SRM
+  check or a guardrail breach). Every number in the memo must equal a fact that was read from
+  the warehouse by a stored SQL query, and each cited query is run again. Facts about the
+  statistics are read from `analysis.*`, the tables the engine itself wrote, so this
+  guarantees the memo quotes the engine correctly. Whether the engine is right is the job of
+  the reference tests. Adversarial evals feed the memo forged numbers, forged SQL and
+  disallowed decisions and check that each is rejected.
 
 ## Results at a glance
 
@@ -64,30 +68,31 @@ Default scenario (`make all`, seed 42, 60,000 users, 14 days). The injected true
 | Metric | Control | Treatment | Δ treatment − control (95% CI) | p | Status |
 |---|---|---|---|---|---|
 | Checkout conversion, raw | 39.03% | 40.50% | +1.47 pp (+0.68, +2.25) | 0.0002 | |
-| **Checkout conversion, CUPED** (decision estimate) | | | **+1.28 pp (+0.58, +1.98)** | 0.0003 | ✅ significant |
+| **Checkout conversion, CUPED** (decision estimate) | | | **+1.28 pp (+0.58, +1.98)** | 0.0003 | significant |
 | Net order value per user, CUPED | $21.35 | $22.15 | +$0.61 (+$0.12, +$1.10) | 0.0140 | |
-| Order cancellation rate | 3.46% | 3.26% | −0.20 pp (−0.52, +0.12) | 0.2175 | 🟢 pass |
-| Average delivery time | 28.53 min | 29.14 min | +0.61 min (+0.47, +0.75) | <0.0001 | 🟠 warn |
-| Late delivery rate | 11.25% | 12.53% | +1.27 pp (+0.69, +1.86) | <0.0001 | 🟠 warn |
+| Order cancellation rate | 3.46% | 3.26% | −0.20 pp (−0.52, +0.12) | 0.2175 | pass |
+| Average delivery time | 28.53 min | 29.14 min | +0.61 min (+0.47, +0.75) | <0.0001 | warn |
+| Late delivery rate | 11.25% | 12.53% | +1.27 pp (+0.69, +1.86) | <0.0001 | warn |
 
 SRM check passed (29,884 vs 29,925 users, p = 0.8669). CUPED made the conversion interval
 10.7% narrower and the order-value interval 20.8% narrower. **Decision: SHIP**, and monitor
 delivery time and late deliveries, which moved the wrong way but stayed within tolerance.
 
-**Can the win be trusted?** The reliability checks re-derive it several ways:
+The reliability checks re-derive the conversion win several ways. Three of them are required
+before the policy allows `ship`:
 
-| Check | Result | |
+| Check | Result | Verdict |
 |---|---|---|
-| Daily peeking, naive z-test (10,000 A/A sims, 14 looks) | 19.37% false positives | the problem |
-| Daily peeking, always-valid mSPRT | 0.81% false positives | the fix |
-| Always-valid interval at day 14 (CUPED) | +0.30 pp to +2.37 pp, p = 0.0054 | ✅ holds under daily checks |
+| Daily peeking, naive z-test (10,000 A/A sims, 14 looks) | 19.37% false positives | why a naive daily check is not used |
+| Daily peeking, always-valid mSPRT | 0.81% false positives | within the 5% budget |
+| Always-valid interval at day 14 (CUPED) | +0.30 pp to +2.37 pp, p = 0.0054 | holds under daily checks |
 | Earliest safe call | day 4 of 14 (a naive test "called" it on day 3) | |
-| Bootstrap 95% CI, 2,000 user-level resamples (required) | +0.60 pp to +1.95 pp | ✅ |
-| Raw estimate has the same sign (required) | +1.47 pp | ✅ |
-| Placebo: conversion in the 30 days *before* launch (required) | +0.44 pp, Holm p = 0.5659 | ✅ no pre-existing difference |
-| Net order value with outliers capped at p99 | +$0.57, p = 0.0159 | ✅ |
-| Secondary metrics after Holm's correction | 3 of 4 significant (avg order value is not) | ✅ |
-| Power for the planned +1.00 pp lift | 79.94% with CUPED, 70.50% raw (CUPED saves 3.6 days) | ✅ sized correctly |
+| Bootstrap 95% CI, 2,000 user-level resamples (required) | +0.60 pp to +1.98 pp | agrees |
+| Raw estimate has the same sign (required) | +1.47 pp | agrees |
+| Placebo: conversion in the 30 days *before* launch (required) | +0.44 pp, Holm p = 0.5659 | no pre-existing difference |
+| Net order value with outliers capped at p99 | +$0.57, p = 0.0159 | agrees |
+| Secondary metrics after Holm's correction | 3 of 4 significant (avg order value is not) | agrees |
+| Power for the planned +1.00 pp lift | 79.94% with CUPED, 70.50% raw (CUPED saves 3.6 days) | sized for the planned effect |
 
 | Scenario | Command | Injected | What the platform concludes | What the AI investigation finds |
 |---|---|---|---|---|
@@ -95,6 +100,11 @@ delivery time and late deliveries, which moved the wrong way but stayed within t
 | Broken logging | `make seed SRM=1` | treatment exposures silently dropped on Android 8.12.0, mostly for low-intent users | SRM fails (p < 0.0001) and the pre-period placebo confirms the selection bias (+1.67 pp before launch); the inflated +2.55 pp "lift" is untrustworthy → **iterate** | **app version 8.12.0**: treatment got 43.34% of its users, everyone else is balanced (p = 0.9594); the imbalance predates the pipeline; data quality is not the cause (9 calls) |
 | Cancellation spike | `make seed CANCEL_SPIKE=1` | treated **food orders at the dinner peak** cancel +20 pp more | guardrail **breach** (+2.34 pp vs +0.50 pp tolerance) despite the conversion win; a sequential guardrail would have flagged it on day 3 → **rollback** | **food orders placed at dinner peak**: +19.38 pp, against −0.19 pp everywhere else; found by drilling into order type × daypart in round two (10 calls) |
 | No effect | `make seed CONVERSION_LIFT_PP=0` | nothing | +0.21 pp, p = 0.55, with 80% power for the planned +1 pp → **iterate** | broad-based: no culprit |
+
+`make seed` only replaces the raw files. Run `make transform analyze` after it. The marts
+(`mart_pipeline_run`), `analysis.run_config` and the three JSON reports each record the batch
+they were built from (`run_id`), and the investigation, the memo and the dashboard refuse to
+combine artifacts from different batches.
 
 <p align="center">
   <img src="docs/assets/dashboard_srm_blocked.png" width="49%" alt="SRM scenario: decision blocked and the AI investigation localising the mismatch to app version 8.12.0">
@@ -117,7 +127,7 @@ writer. Individual steps:
 |---|---|
 | `make setup` | `.venv` + the fully pinned, cross-platform lock (`requirements.txt`) |
 | `make seed` | deterministic raw events (Parquet + JSONL) and dbt seed tables |
-| `make transform` | `dbt build`: 16 models + 130 data tests |
+| `make transform` | `dbt build`: models and data tests, staging through marts |
 | `make analyze` | statistics + reliability engine, the AI investigation, then the validated AI decision memo (`reports/`) |
 | `make investigate` | re-run only the AI investigation |
 | `make test` | `dbt test` + `pytest` (stats reference checks, AI evals, dashboard smoke tests) |
@@ -132,59 +142,78 @@ is replaced by the offline playbook / writer, with the fallback recorded.
 
 ## Architecture
 
-```mermaid
-flowchart LR
-    GEN["pipelines/generate_events.py<br/>seeded · edge cases + ground truth"]
-    subgraph RAW["raw · Parquet / JSONL"]
-        R1[user_exposures]
-        R2[checkout_orders CDC]
-        R3["courier_deliveries/*.jsonl"]
-        R4[user_pre_experiment_history]
-    end
-    subgraph DBT["dbt + DuckDB"]
-        subgraph STG[staging]
-            S1[stg_user_exposures]
-            S2[stg_checkout_orders]
-            S3[stg_courier_deliveries]
-            S4[stg_user_pre_experiment_history]
-        end
-        subgraph INTER[intermediate]
-            I1[int_experiment_assignments]
-            I2[int_orders_attributed]
-            I3[int_order_delivery_outcomes]
-            I4[int_user_pre_experiment_features]
-        end
-        subgraph MARTS[marts]
-            D1[dim_users]
-            D2[dim_experiment_variants]
-            F1[fct_orders]
-            F2[fct_experiment_user_metrics]
-            M1[mart_experiment_summary]
-            M3[mart_experiment_daily]
-            M2[mart_data_quality_audit]
-            M4[mart_data_quality_by_variant]
-        end
-    end
-    STATS["src/stats_engine.py<br/>z-test · Welch · delta method · CUPED · SRM<br/>+ reliability: mSPRT · bootstrap · placebo · Holm · power"]
-    INV["src/investigator.py<br/>triggers → plan → whitelisted tools → report<br/>BH family · causal-claim validators"]
-    AI["src/ai_readout.py<br/>policy → LLM → 5 validators"]
-    APP["app/dashboard.py<br/>Streamlit"]
-    GEN --> RAW
-    R1 --> S1 --> I1
-    R2 --> S2 --> I2
-    R3 --> S3 --> I3
-    R4 --> S4 --> I4
-    I1 --> I2 & D1 & F2
-    I4 --> D1 & F2
-    I2 & I3 --> F1 --> F2 --> M1
-    F1 & F2 --> M3
-    D2 --> M1
-    RAW -. audited by .-> M2 & M4
-    F2 & M3 --> STATS --> INV --> AI
-    F1 & D1 & M4 --> INV
-    M1 --> AI
-    M1 & M2 & STATS & INV & AI --> APP
+Four programs write to one DuckDB file, one after the other. Each arrow is a hand-off, and
+the three numbered ones are contracts: a change that breaks one fails there, not three steps
+later.
+
+```text
+pipelines/generate_events.py        seeded: same seed, byte-identical files
+  |
+  |   data/raw/
+  |     user_exposures.parquet                one row per delivery of an exposure event
+  |     checkout_orders.parquet               one row per delivery of an order CDC event
+  |     courier_deliveries/*.jsonl            one row per upload of a courier event, by ingestion date
+  |     user_pre_experiment_history.parquet   one row per extracted pre-period order
+  |     _manifest.json                        run_id, row counts, file hashes, injected-defect counts
+  v
+[1] files -> dbt      the schemas declared in _sources.yml are compared with the files (Parquet
+  |                   column types, JSON keys), and the rows dbt reads must equal the rows the
+  |                   manifest says were landed
+  v
+dbt build             data/warehouse/delivery.duckdb
+  |     reference.*       seeds    experiment window, variants, expected allocation
+  |     staging.*         views    one per source: dedupe, cast, normalise
+  |     intermediate.*    views    assignment, attribution window, delivery milestones, CUPED covariate
+  |     marts.*           tables   dim_ / fct_ / mart_, and mart_pipeline_run (the batch's run_id)
+  v
+[2] marts -> Python   enforced dbt contracts: all 143 mart columns are declared with their types
+  v
+src/stats_engine.py   reads fct_experiment_user_metrics and mart_experiment_daily
+  |     analysis.*        tables   and reports/stats_results.json
+  v
+src/investigator.py   reads marts and analysis.sequential_looks
+  |     investigation.*   tables   and reports/investigation.json
+  v
+src/ai_readout.py     reads marts, analysis.* and investigation.*
+  |     analysis.decision_readout  and reports/decision_memo.json
+  v
+[3] one batch         analysis.run_config and the three JSON reports carry the run_id of
+  |                   marts.mart_pipeline_run; the investigation, the memo and the dashboard
+  |                   refuse to mix batches
+  v
+app/dashboard.py      read-only: three marts (summary, audit, pipeline run) and the three reports
 ```
+
+### Layers and grain
+
+Each model's grain is stated in its first line and tested as a key. Keys are natural
+(`order_id`, `user_id`, `experiment_id`, and `variant_key` = `experiment_id:variant`, built by
+one macro). There are no hashed surrogate keys: every entity has one source system, so there
+is nothing to conform.
+
+| Layer | Model | Grain (tested key) | What it decides |
+|---|---|---|---|
+| staging | `stg_user_exposures` | exposure event | first receipt of a replayed event wins |
+| | `stg_checkout_orders` | order | latest CDC state by `updated_at` |
+| | `stg_courier_deliveries` | courier event | first ingestion wins; ordered by event time, not arrival |
+| | `stg_user_pre_experiment_history` | historical order | duplicate extract rows dropped |
+| | `stg_landing_manifest` | batch | |
+| intermediate | `int_experiment_assignments` | (experiment, user) | variant of the first exposure; crossovers flagged |
+| | `int_orders_attributed` | (experiment, order) | clean users, placed in [first exposure, window end) |
+| | `int_order_delivery_outcomes` | order | milestones by event time |
+| | `int_user_pre_experiment_features` | (experiment, user) | only orders before `start_at` reach the covariate |
+| marts | `dim_experiment_variants` | variant | |
+| | `dim_users` | (experiment, user) | every assigned user, crossovers included |
+| | `fct_orders` | (experiment, order) | attributed orders only; money stays DECIMAL |
+| | `fct_experiment_user_metrics` | (experiment, user) | clean users, zeros kept: the input to every test |
+| | `mart_experiment_summary` | variant | the metric definitions the dashboard and the memo print |
+| | `mart_experiment_daily` | (variant, day) | cumulative, with the sufficient statistics for sequential tests |
+| | `mart_data_quality_audit` | check | rows removed, repaired or excluded |
+| | `mart_data_quality_by_variant` | (check, variant) | the same, per arm |
+| | `mart_pipeline_run` | one row | which landed batch the marts hold |
+
+`analysis.*` (14 tables) and `investigation.*` (9 tables) are written by pandas after dbt has
+finished. They are not dbt models: see [Known limits](#known-limits).
 
 ### Star schema
 
@@ -192,8 +221,8 @@ flowchart LR
 erDiagram
     dim_experiment_variants ||--o{ fct_experiment_user_metrics : variant_key
     dim_experiment_variants ||--o{ fct_orders : variant_key
-    dim_users ||--o| fct_experiment_user_metrics : user_id
-    dim_users ||--o{ fct_orders : user_id
+    dim_users ||--o| fct_experiment_user_metrics : "experiment_id, user_id"
+    dim_users ||--o{ fct_orders : "experiment_id, user_id"
     dim_experiment_variants {
         varchar variant_key PK
         varchar experiment_id
@@ -202,7 +231,9 @@ erDiagram
         double expected_allocation
     }
     dim_users {
+        varchar experiment_id PK
         varchar user_id PK
+        varchar variant
         varchar platform
         varchar app_version
         varchar city
@@ -211,35 +242,82 @@ erDiagram
         boolean is_crossover
     }
     fct_orders {
+        varchar experiment_id PK
         varchar order_id PK
         varchar user_id FK
         varchar variant_key FK
         varchar order_type
         varchar daypart
-        double net_order_value
+        decimal net_order_value
         boolean is_canceled
         double delivery_duration_mins
         boolean is_late_delivery
     }
     fct_experiment_user_metrics {
+        varchar experiment_id PK
         varchar user_id PK
         varchar variant_key FK
         integer conversion_flag
+        integer completed_flag
+        bigint orders_placed
         double net_order_value
-        double delivery_duration_mins
-        boolean is_canceled
+        double total_delivery_mins
         bigint pre_experiment_orders_30d
     }
 ```
 
-`mart_experiment_summary` rolls `fct_experiment_user_metrics` up to one row per variant for BI
-and the memo. `mart_experiment_daily` is the monitoring view: one row per variant per day,
-cumulative as of that day's end, with the user-level sums of squares and cross-products the
-sequential tests need; its last day reconciles exactly with the summary (a singular test).
-`mart_data_quality_by_variant` splits the data-quality checks by arm, so the investigation can
-tell a variant-dependent pipeline problem from a real effect; it reconciles with the audit. `mart_data_quality_audit` reads the raw sources next to the cleaned models, so
-every exclusion is traceable. Two dbt **exposures** declare the dashboard and the AI memo as
-downstream consumers.
+`mart_experiment_summary` rolls `fct_experiment_user_metrics` up to one row per variant for
+the dashboard and the memo. `mart_experiment_daily` is the monitoring view: one row per
+variant per day, cumulative as of that day's end, with the user-level sums of squares and
+cross-products the sequential tests need; its last day reconciles exactly with the summary (a
+singular test). `mart_data_quality_by_variant` splits the data-quality checks by arm, so the
+investigation can tell a variant-dependent pipeline problem from a real effect; it reconciles
+with the audit. `mart_data_quality_audit` reads the raw sources next to the cleaned models to
+count what staging removed. Three dbt exposures declare the dashboard, the memo and the
+investigation as downstream consumers.
+
+### Design decisions
+
+**Why DuckDB.** The default seed lands 517,053 rows across the four feeds. One process writes
+at a time, everything is rebuilt from the files on every run, and CI builds the warehouse from
+scratch five times per push (once in `make transform`, four scenario builds in
+`tests/conftest.py`). DuckDB reads the Parquet and JSONL where they lie, so there is no load
+step, and the warehouse is one file a test can copy. A server database would add a service to
+CI and buy nothing at this size.
+
+**Where it stops fitting.** The first limit is writers, not rows. A DuckDB file takes one
+read-write process or any number of read-only ones. dbt, the statistics engine, the
+investigation and the memo are four writers that coexist only because `make` runs them in
+sequence, and a read-only session left open makes the next writer fail on the file lock. Two
+experiments analysed at once would need a file each, or a server. The step before changing
+engines is to have the Python stages write Parquet that a second dbt phase models: dbt becomes
+the only writer, and `analysis.*` and `investigation.*` get contracts and lineage. Moving the
+dbt project to another warehouse means rewriting its DuckDB-flavoured SQL (`qualify`,
+`arg_min` / `arg_max`, `epoch_ms`, `to_days`, `quantile_cont`, and the `read_parquet` /
+`read_json` sources).
+
+The second limit is that staging is views over files, so every test and every downstream
+model re-reads and re-dedupes the JSONL. That is fine at 183,264 courier events. When it is
+not, staging becomes an incremental table partitioned by ingestion date with a reprocessing
+window of four days, because the generator delivers late courier events one to four days
+after they happened.
+
+**Pattern not used: one order fact per vertical.** Food and parcel orders share `fct_orders`,
+with `order_type` as a column. In this data the two have the same lifecycle (placed, then
+canceled, or assigned, picked up, and delivered or failed) and the same grain, and every
+experiment metric is defined across both. Two facts would mean two copies of the attribution
+and delivery logic and a union in every metric. The split becomes right when a vertical gets
+attributes the other cannot have (parcel weight, a second address, a scheduled window). The
+plan then is a shared order core with one detail table per vertical keyed by `order_id`, not
+nullable columns on the fact.
+
+**Reproducibility.** The same seed gives byte-identical raw files (their hashes are in the
+manifest). The marts and the statistics are reproducible to within 1e-9 relative, not bit for
+bit: DuckDB sums DOUBLEs on several threads and the order of the additions varies between
+builds. Two things keep that from mattering. Money is summed as DECIMAL, which is exact in any
+order, and the engine sorts users before the bootstrap, which resamples by row position.
+`settings: {threads: 1}` in `dbt/profiles.yml` makes the marts bit-identical at the cost of a
+slower build.
 
 ## Edge cases and how the pipeline handles them
 
@@ -277,7 +355,7 @@ select
     sum(net_order_value)       / count(*)               as net_order_value_per_user,   -- secondary
     sum(orders_completed)      / count(*)               as orders_per_user,            -- secondary
     sum(net_order_value)       / sum(orders_completed)  as avg_order_value,            -- secondary
-    count(*) filter (where orders_completed > 0) / count(*) as completed_conversion_rate, -- secondary
+    sum(completed_flag)        / count(*)               as completed_conversion_rate,  -- secondary
     sum(orders_canceled)       / sum(orders_placed)     as order_cancel_rate,          -- guardrail
     sum(total_delivery_mins)   / sum(orders_delivered)  as avg_delivery_duration_mins, -- guardrail
     sum(orders_late)           / sum(orders_delivered)  as late_delivery_rate          -- guardrail
@@ -505,32 +583,40 @@ this README.
 
 ## Quality gates
 
-- **130 dbt data tests**: uniqueness, not-null, accepted values and relationships on every
-  layer, expression tests, and seven singular tests (attribution window, CUPED covariate
-  leakage, summary ↔ fact reconciliation, delivery timeline order, allocation sums, daily mart
-  cumulative and reconciled, variant data quality ↔ audit reconciliation).
-- **144 pytest tests**: generator determinism and scenario isolation, exact edge-case accounting,
+Counts are not written here because they go stale: `dbt build` and `pytest` print them.
+
+- **dbt data tests.** Keys (single and compound), not-null, accepted values and relationships
+  on every layer, expression tests, enforced contracts on every mart, and thirteen singular
+  tests. Three of those check the hand-off from the generator (declared source schemas, JSON
+  keys, landed row counts), two check that orders and users add up across layers without the
+  generator's ground truth, and the rest cover the attribution window, CUPED covariate
+  leakage, summary ↔ fact and daily ↔ summary reconciliation, the delivery timeline,
+  allocation sums, variant data quality ↔ audit, and a sample ratio check that warns instead
+  of failing so a broken experiment can still be investigated.
+- **pytest.** Generator determinism and scenario isolation, exact edge-case accounting,
   statistical reference checks, A/A calibration, sequential-testing guarantees, bootstrap and
   power calibration, investigation statistics (delta method, interaction vs cluster-robust OLS,
   one BH family, false-culprit calibration), end-to-end scenario outcomes, memo and
-  investigation evals, provider contracts, dashboard smoke tests and repo hygiene (no secrets,
-  data or unpinned dependencies tracked).
+  investigation evals, provider contracts, dashboard smoke tests, run identity across the
+  warehouse and the reports, independence from physical row order, engine ↔ summary-mart
+  metric agreement, and repo hygiene (no secrets, data or unpinned dependencies tracked).
 - **CI** ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)): lint, seed, `dbt build`,
   analyze and test on every push, with the readout uploaded as an artifact.
-- **Determinism**: the same seed gives byte-identical raw files (SHA-256 in
-  `data/raw/_manifest.json`), and every dependency is pinned in a universal lock.
+- **Reproducibility.** The same seed gives byte-identical raw files (SHA-256 in
+  `data/raw/_manifest.json`), every dependency is pinned in a universal lock, and the marts
+  and statistics are reproducible to within 1e-9 (see Design decisions).
 
 ## Project structure
 
 ```
 ├── pipelines/generate_events.py   # deterministic raw event generator + ground-truth manifest
 ├── dbt/
-│   ├── models/staging/            # dedupe, cast, normalise (4 models)
+│   ├── models/staging/            # one model per source: dedupe, cast, normalise; _sources.yml is the file contract
 │   ├── models/intermediate/       # assignment, attribution, delivery outcomes, CUPED features
-│   ├── models/marts/              # star schema, summary mart, data-quality audit
+│   ├── models/marts/              # star schema, summary and daily marts, data-quality audit, run id; contracts in _marts.yml
 │   ├── tests/                     # singular data tests
-│   ├── macros/                    # schema naming + in-repo generic test (no dbt packages)
-│   └── seeds/                     # experiment registry: the single source of truth
+│   ├── macros/                    # schema naming, variant_key, in-repo generic tests (no dbt packages)
+│   └── seeds/                     # experiment registry: window, variants, expected allocation
 ├── src/
 │   ├── estimators.py              # z-test, Welch, delta method, CUPED, SRM, MDE
 │   ├── stats_engine.py            # orchestration -> reports/ + analysis.*
@@ -554,17 +640,49 @@ this README.
 └── .github/workflows/ci.yml
 ```
 
-## Limitations and next steps
+## Known limits
 
-- One experiment with two arms (the engine asserts it). More arms need multiple-comparison
-  control.
+Data and modelling:
+
+- **One clock.** Every timestamp is UTC with no zone, for six cities in three time zones.
+  `daypart` is a band of hours on that clock, not local time. Order times are also spread
+  evenly over the day, so `dinner_peak` marks four of twenty-four equally busy hours: it is
+  where the cancellation scenario injects its effect, not a demand peak.
+- **Couriers are a column.** One courier per order, never missing, never reassigned, with
+  consistent clocks. `courier_id` reaches `fct_orders` and nothing aggregates it: there is no
+  courier dimension and no courier-load metric.
+- **No order is in flight.** Every order that is not canceled ends delivered or failed, so
+  the `in_transit`, `assigned` and `unassigned` statuses never occur and the
+  `orders_without_delivery_outcome` check is always zero.
+- **Parcel is an attribute.** `order_type` is the only thing that tells food and parcel apart.
+  They share a lifecycle and differ in order value, prep time, fee and promised ETA.
+- **One experiment, two arms.** The dbt models are keyed by `experiment_id`, but the generator
+  reads the first row of the registry and the engine raises on a second experiment or a third
+  variant. More arms would also need multiple-comparison control.
+- **The CDC feed has no sequence number.** An order's latest state is chosen by `updated_at`,
+  with the event id as the tie-break.
+- **The data is synthetic.** Effects are injected, which is what makes the evals checkable.
+
+Pipeline:
+
+- **`analysis.*` and `investigation.*` are outside dbt.** Those 23 tables are written by
+  pandas: no contracts, no dbt tests, no lineage. The investigation's row tables are typed
+  from their Pydantic models; the rest take whatever types pandas infers.
+- **Staging and intermediate are views over `data/raw`.** The DuckDB file is not
+  self-contained, and `make seed` changes those views underneath the marts until
+  `make transform` runs. `run_id` exists because of this.
+- **Bad rows stop the build.** One courier timestamp that does not parse fails staging and
+  everything downstream. There is no quarantine table.
+- **Full refresh only.** Every run rebuilds everything from the files.
+- **One writer at a time.** See Design decisions.
+
+Statistics and LLM:
+
 - The mSPRT is conservative with only 14 looks (0.81% false positives against a 5% budget);
   a group-sequential design with an alpha-spending function would spend the budget more fully.
-- All intervals except the bootstrap rest on normal approximations, which hold comfortably at
-  30,000 users per arm (the bootstrap agrees within 2%) but would need care in small tests.
-- The data is synthetic. Effects are injected, which is what makes the evals checkable.
-- dbt runs as full refreshes. Incremental models with a reprocessing window for late-arriving
-  courier events would be the production step.
+- All intervals except the bootstrap rest on normal approximations, which hold at 30,000 users
+  per arm (bootstrap standard errors are within 4% of the analytic ones) but would need care
+  in small tests.
 - Live-LLM behaviour is covered by mocked contract tests and opt-in live evals, not by CI.
 - The investigation localises a symptom to the segments its catalog can express (eight
   dimensions and their order-level cross). Order-level segments split orders, which the

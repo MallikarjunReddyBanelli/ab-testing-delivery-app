@@ -52,14 +52,18 @@ Run dbt through `make`, or export `DUCKDB_PATH` and `RAW_DATA_DIR` and pass
 1. **Never commit generated artifacts or secrets.** `data/`, `reports/`, `*.duckdb`,
    `*.parquet`, `*.jsonl`, `.env` and `dbt/target/` are gitignored, and
    `tests/test_repo_hygiene.py` fails if any of them become tracked.
-2. **Determinism is a feature.** The generator must stay byte-identical for a given seed. Draw
-   randomness from the component's own stream and draw it unconditionally, so a scenario toggle
-   changes only the component it targets (tests enforce this).
+2. **Keep the generator byte-identical for a given seed.** Draw randomness from the component's
+   own stream and draw it unconditionally, so a scenario toggle changes only the component it
+   targets (tests enforce this). Anything in Python that depends on row position must sort
+   what it reads from DuckDB: a table has no order, and it changes between builds.
 3. **Every injected edge case needs a ground-truth counter** in the manifest, a row in
    `mart_data_quality_audit`, and an equality test in `tests/test_pipeline_integrity.py`.
-4. **dbt naming:** `stg_` (one source, cleaned), `int_` (business logic), `dim_` / `fct_`
-   (star schema), `mart_` (reporting rollups). Every model gets a YAML entry with column tests.
-   No dbt packages: generic tests live in `dbt/macros/`.
+4. **dbt naming and contracts:** `stg_` (one source, cleaned), `int_` (business logic), `dim_` /
+   `fct_` (star schema), `mart_` (reporting rollups). A model's first line states its grain and
+   a test asserts it as a key (`unique`, or `unique_combination` for a compound one). A new
+   source column is declared in `_sources.yml` first; a new mart column is declared with its
+   type in `_marts.yml`, where contracts are enforced. Python reads `marts.*` only, never
+   staging or intermediate. No dbt packages: generic tests live in `dbt/macros/`.
 5. **Statistics:** every estimator needs a test against an independent reference
    (statsmodels / SciPy / cluster-robust OLS) and must stay calibrated in the A/A simulation
    tests. Inference happens at the randomisation unit (user); order-level ratios use the delta
