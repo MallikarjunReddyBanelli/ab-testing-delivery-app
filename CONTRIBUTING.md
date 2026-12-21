@@ -1,6 +1,6 @@
-# AGENTS.md
+# Contributing
 
-Instructions for AI coding agents (and humans) working in this repository.
+How to set up, run and change this project, and the conventions that keep it reproducible.
 
 ## Commands
 
@@ -21,7 +21,7 @@ Instructions for AI coding agents (and humans) working in this repository.
 Run dbt through `make`, or export `DUCKDB_PATH` and `RAW_DATA_DIR` and pass
 `--project-dir dbt --profiles-dir dbt`.
 
-## Layout
+## Project layout
 
 - `pipelines/generate_events.py`: deterministic raw event generator. It also writes
   `_manifest.json`, the ground-truth count of every injected edge case.
@@ -47,7 +47,7 @@ Run dbt through `make`, or export `DUCKDB_PATH` and `RAW_DATA_DIR` and pass
   from scratch in a temp dir, so tests never depend on `data/`. Agent evals that run the
   investigation write `investigation.*`, so they work on a private copy of the warehouse.
 
-## Rules
+## Conventions
 
 1. **Never commit generated artifacts or secrets.** `data/`, `reports/`, `*.duckdb`,
    `*.parquet`, `*.jsonl`, `.env` and `dbt/target/` are gitignored, and
@@ -67,7 +67,7 @@ Run dbt through `make`, or export `DUCKDB_PATH` and `RAW_DATA_DIR` and pass
    BH-corrected, and guardrails are never corrected (that would hide harm). Anything checked
    repeatedly over time must use always-valid inference (`src/sequential.py`), never a naive
    p-value.
-6. **AI agent:** never weaken a validator or a hard rule to make a model pass. Every number
+6. **LLM features:** never weaken a validator or a hard rule to make a model's output pass. Every number
    in a memo must come from `src/formatting.py` via a fact in the evidence pack. A new fact
    needs SQL that returns exactly one value. A new failure mode gets an adversarial eval in
    `tests/test_ai_evals.py`.
@@ -78,5 +78,5 @@ Run dbt through `make`, or export `DUCKDB_PATH` and `RAW_DATA_DIR` and pass
    rest, and the symptom vanishes outside it). Never loosen that rule to make a scenario pass:
    each scenario's true cause is recorded in the generator manifest (`root_causes`) and the evals
    check the investigation against it, including blaming nothing where nothing was injected.
-9. **Verify before claiming.** A change is done when `make transform`, `make analyze`,
+9. **Definition of done.** A change is done when `make transform`, `make analyze`,
    `make test` and `make lint` all pass.

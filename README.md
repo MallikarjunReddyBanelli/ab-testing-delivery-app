@@ -17,7 +17,16 @@ zero paid dependencies, one command.
 
 ![Executive dashboard: decision banner, KPIs and the validated AI decision memo](docs/assets/dashboard_overview.png)
 
-## What makes it different
+## Why I built this
+
+Most A/B testing projects end with a t-test on a clean CSV. Real experiments break in messier
+ways: events arrive late or twice, one app version silently stops logging, a win on the main
+metric hides harm on a guardrail, and people check the dashboard every morning until something
+looks significant. I wanted to build the whole lifecycle end to end, from raw event logs to a
+decision a product team can act on, and to make every step testable, including the parts that
+use an LLM.
+
+## Highlights
 
 - **Trustworthy experimentation, not just a t-test.** Inference runs at the randomisation
   unit (the user). Order-level guardrails use the delta method so clustered orders don't fake
@@ -540,7 +549,8 @@ this README.
 ├── config/decision_policy.yml     # alpha, SRM threshold, tolerances, sequential, robustness, investigation
 ├── tests/                         # pytest suite (see Quality gates)
 ├── docs/assets/                   # screenshots
-├── Makefile · requirements.in/.txt · pyproject.toml · .env.example · AGENTS.md
+├── Makefile · requirements.in/.txt · pyproject.toml · .env.example
+├── CONTRIBUTING.md · LICENSE
 └── .github/workflows/ci.yml
 ```
 
@@ -572,5 +582,14 @@ this README.
 - Howard, Ramdas, McAuliffe, Sekhon (2021). *Time-uniform, nonparametric, nonasymptotic confidence sequences*.
 - Holm (1979). *A Simple Sequentially Rejective Multiple Test Procedure*.
 - Benjamini, Hochberg (1995). *Controlling the False Discovery Rate*.
-- Kohavi, Tang, Xu (2020), ch. 3: Twyman's law ("any figure that looks interesting or different is usually wrong").
-- Kohavi, Tang, Xu (2020). *Trustworthy Online Controlled Experiments*.
+- Kohavi, Tang, Xu (2020). *Trustworthy Online Controlled Experiments* (ch. 3 on Twyman's law: "any figure that looks interesting or different is usually wrong").
+
+## Author
+
+**Mallikarjun Reddy Banelli** · [github.com/MallikarjunReddyBanelli](https://github.com/MallikarjunReddyBanelli)
+
+Questions and suggestions are welcome: open an issue.
+
+## License
+
+[MIT](LICENSE)
