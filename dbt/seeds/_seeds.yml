@@ -23,7 +23,14 @@ seeds:
             expression: "end_at > start_at and pre_period_days > 0"
 
   - name: experiment_variants
-    description: Variants per experiment with the allocation the assignment service targets.
+    description: >
+      Variants per experiment with the allocation the assignment service targets. This file
+      is the list of valid variant labels: staging and intermediate test against it instead
+      of repeating the labels.
+    data_tests:
+      - unique_combination:
+          arguments:
+            columns: [experiment_id, variant]
     columns:
       - name: experiment_id
         data_tests:
@@ -33,11 +40,7 @@ seeds:
                 to: ref('experiments')
                 field: experiment_id
       - name: variant
-        data_tests:
-          - not_null
-          - accepted_values:
-              arguments:
-                values: ["control", "treatment"]
+        data_tests: [not_null]
       - name: expected_allocation
         data_tests:
           - not_null

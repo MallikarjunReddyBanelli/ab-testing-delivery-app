@@ -17,6 +17,9 @@ flags:
 vars:
   # Courier events ingested more than this many minutes after they happened are "late-arriving".
   late_arrival_threshold_mins: 60
+  # Chi-square critical value (1 degree of freedom) for p < 0.001, the SRM threshold in
+  # config/decision_policy.yml. Used by tests/assert_no_sample_ratio_mismatch.sql (a warning).
+  srm_chi2_critical: 10.828
 
 models:
   ab_testing_delivery:

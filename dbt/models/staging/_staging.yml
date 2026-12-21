@@ -17,12 +17,15 @@ models:
                 to: ref('experiments')
                 field: experiment_id
       - name: variant
-        description: Normalised label (`lower(trim(raw))`); the raw label stays in `variant_raw`.
+        description: >
+          Normalised label (`lower(trim(raw))`); the raw label stays in `variant_raw`. After
+          normalising, every label must be a variant in the registry seed.
         data_tests:
           - not_null
-          - accepted_values:
+          - relationships:
               arguments:
-                values: ["control", "treatment"]
+                to: ref('experiment_variants')
+                field: variant
       - name: exposed_at
         data_tests: [not_null]
       - name: received_at

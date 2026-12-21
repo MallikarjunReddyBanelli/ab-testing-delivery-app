@@ -12,11 +12,16 @@ models:
 
   - name: dim_users
     description: >
-      User dimension for the experiment population: profile at first exposure, pre-period
-      behaviour and segment. Crossover users are kept here (flagged) for auditability.
+      One row per (experiment, user) in the experiment population: profile at first exposure,
+      pre-period behaviour and segment. Crossover users are kept here (flagged) for
+      auditability. Built from exposure events, so a user who was never exposed is not in it.
+    data_tests:
+      - unique_combination:
+          arguments:
+            columns: [experiment_id, user_id]
     columns:
       - name: user_id
-        data_tests: [unique, not_null]
+        data_tests: [not_null]
       - name: user_segment
         description: dormant (0 pre-period orders), occasional (1-3), habitual (4+).
         data_tests:
@@ -27,11 +32,17 @@ models:
 
   - name: fct_orders
     description: >
-      Order fact. One row per attributed order with value, cancellation and delivery outcome.
-      Delivery duration = delivered_at - placed_at, by event time.
+      One row per (experiment, attributed order) with value, cancellation and delivery outcome.
+      Orders that were not attributed (never-exposed users, crossovers, outside the window)
+      are not here: they are counted in mart_data_quality_audit. Delivery duration =
+      delivered_at - placed_at, by event time.
+    data_tests:
+      - unique_combination:
+          arguments:
+            columns: [experiment_id, order_id]
     columns:
       - name: order_id
-        data_tests: [unique, not_null]
+        data_tests: [not_null]
       - name: user_id
         data_tests:
           - not_null
@@ -80,12 +91,11 @@ models:
 
   - name: fct_experiment_user_metrics
     description: >
-      User-level experiment fact, the input to every statistical test. One row per clean
-      experiment user, including users who never ordered.
+      User-level experiment fact, the input to every statistical test. One row per
+      (experiment, clean user), including users who never ordered.
     columns:
       - name: user_id
         data_tests:
-          - unique
           - not_null
           - relationships:
               arguments:
@@ -125,6 +135,9 @@ models:
         description: CUPED covariate. Completed orders in the 30 days before the start.
         data_tests: [not_null]
     data_tests:
+      - unique_combination:
+          arguments:
+            columns: [experiment_id, user_id]
       - expression_is_true:
           arguments:
             expression: >-
@@ -156,10 +169,6 @@ models:
           - expression_is_true:
               arguments:
                 expression: "late_delivery_rate between 0 and 1"
-    data_tests:
-      - expression_is_true:
-          arguments:
-            expression: "abs(observed_allocation - expected_allocation) < 0.25"
 
   - name: mart_experiment_daily
     description: >
@@ -168,6 +177,9 @@ models:
       user-level sufficient statistics (sums of squares and cross-products) the sequential tests
       need. The last day reconciles exactly with mart_experiment_summary.
     data_tests:
+      - unique_combination:
+          arguments:
+            columns: [variant_key, day_index]
       - expression_is_true:
           arguments:
             expression: >-
@@ -185,12 +197,11 @@ models:
                 to: ref('dim_experiment_variants')
                 field: variant_key
       - name: day_index
-        description: 1 = first day of the experiment; cumulative values are as of the end of it.
-        data_tests:
-          - not_null
-          - expression_is_true:
-              arguments:
-                expression: "day_index between 1 and 14"
+        description: >
+          1 = first day of the experiment; cumulative values are as of the end of it. The last
+          day is the window length in the experiments seed
+          (assert_daily_mart_covers_the_experiment_window).
+        data_tests: [not_null]
       - name: users
         data_tests: [not_null]
 
@@ -200,6 +211,9 @@ models:
       affected (numerator) out of the rows at risk (denominator). An investigation compares the
       arms to rule out (or in) a pipeline problem that hits one variant harder than the other.
     data_tests:
+      - unique_combination:
+          arguments:
+            columns: [check_name, variant_key]
       - expression_is_true:
           arguments:
             expression: "affected_rows >= 0 and affected_rows <= rows_at_risk and rate between 0 and 1"

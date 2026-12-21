@@ -3,36 +3,47 @@ version: 2
 models:
   - name: int_experiment_assignments
     description: >
-      One row per experiment user with an in-window exposure: first exposure time, the variant
-      seen first, profile at first exposure, and a crossover flag for users logged in both
-      variants.
+      One row per (experiment, user) with an in-window exposure: first exposure time, the
+      variant seen first, profile at first exposure, and a crossover flag for users logged in
+      both variants.
+    data_tests:
+      - unique_combination:
+          arguments:
+            columns: [experiment_id, user_id]
     columns:
+      - name: experiment_id
+        data_tests: [not_null]
       - name: user_id
-        description: Unique per experiment (the project currently has one experiment).
-        data_tests: [unique, not_null]
+        data_tests: [not_null]
       - name: variant
+        description: The variant of the first exposure. Must be a variant the registry knows.
         data_tests:
           - not_null
-          - accepted_values:
+          - relationships:
               arguments:
-                values: ["control", "treatment"]
+                to: ref('experiment_variants')
+                field: variant
       - name: first_exposed_at
         data_tests: [not_null]
       - name: distinct_variants_seen
         data_tests:
           - expression_is_true:
               arguments:
-                expression: "distinct_variants_seen between 1 and 2"
+                expression: "distinct_variants_seen >= 1"
       - name: is_crossover
         data_tests: [not_null]
 
   - name: int_orders_attributed
     description: >
-      Orders credited to the experiment: clean users only, placed in
+      One row per (experiment, order) credited to the experiment: clean users only, placed in
       [first exposure, window end).
+    data_tests:
+      - unique_combination:
+          arguments:
+            columns: [experiment_id, order_id]
     columns:
       - name: order_id
-        data_tests: [unique, not_null]
+        data_tests: [not_null]
       - name: mins_since_first_exposure
         data_tests:
           - expression_is_true:
@@ -52,11 +63,15 @@ models:
 
   - name: int_user_pre_experiment_features
     description: >
-      Pre-period CUPED covariates per experiment user, computed strictly before the experiment
-      start (leakage guard against the late extract).
+      One row per (experiment, user). Pre-period CUPED covariates, computed strictly before
+      the experiment start (leakage guard against the late extract).
+    data_tests:
+      - unique_combination:
+          arguments:
+            columns: [experiment_id, user_id]
     columns:
       - name: user_id
-        data_tests: [unique, not_null]
+        data_tests: [not_null]
       - name: pre_experiment_orders_30d
         description: Completed (non-canceled) orders in the 30 days before the experiment start.
         data_tests:
