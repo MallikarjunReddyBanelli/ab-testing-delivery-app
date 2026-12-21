@@ -168,7 +168,7 @@ dbt build             data/warehouse/delivery.duckdb
   v
 [2] marts -> Python   enforced dbt contracts: all 143 mart columns are declared with their types
   v
-src/stats_engine.py   reads fct_experiment_user_metrics and mart_experiment_daily
+src/stats_engine.py   reads fct_experiment_user_metrics, mart_experiment_daily and dim_experiment_variants
   |     analysis.*        tables   and reports/stats_results.json
   v
 src/investigator.py   reads marts and analysis.sequential_looks
@@ -182,6 +182,71 @@ src/ai_readout.py     reads marts, analysis.* and investigation.*
   |                   refuse to mix batches
   v
 app/dashboard.py      read-only: three marts (summary, audit, pipeline run) and the three reports
+```
+
+### Model lineage
+
+Every dbt model and what reads it, taken from the dbt manifest. Dotted arrows are the data
+quality audit, which reads the raw files next to the cleaned models, and the batch identity
+(`run_id`) that every reader checks.
+
+```mermaid
+flowchart LR
+    GEN["pipelines/generate_events.py<br/>seeded · defects + ground truth"]
+    subgraph RAW["raw · Parquet / JSONL"]
+        R1[user_exposures]
+        R2[checkout_orders CDC]
+        R3["courier_deliveries/*.jsonl"]
+        R4[user_pre_experiment_history]
+        R5["_manifest.json"]
+    end
+    subgraph DBT["dbt + DuckDB"]
+        subgraph STG["staging · views"]
+            S1[stg_user_exposures]
+            S2[stg_checkout_orders]
+            S3[stg_courier_deliveries]
+            S4[stg_user_pre_experiment_history]
+            S5[stg_landing_manifest]
+        end
+        subgraph INTER["intermediate · views"]
+            I1[int_experiment_assignments]
+            I2[int_orders_attributed]
+            I3[int_order_delivery_outcomes]
+            I4[int_user_pre_experiment_features]
+        end
+        subgraph MARTS["marts · tables with enforced contracts"]
+            D1[dim_users]
+            D2[dim_experiment_variants]
+            F1[fct_orders]
+            F2[fct_experiment_user_metrics]
+            M1[mart_experiment_summary]
+            M3[mart_experiment_daily]
+            M2[mart_data_quality_audit]
+            M4[mart_data_quality_by_variant]
+            M5[mart_pipeline_run]
+        end
+    end
+    STATS["src/stats_engine.py<br/>analysis.*"]
+    INV["src/investigator.py<br/>investigation.*"]
+    AI["src/ai_readout.py<br/>decision memo"]
+    APP["app/dashboard.py<br/>Streamlit"]
+    GEN --> RAW
+    R1 --> S1 --> I1
+    R2 --> S2 --> I2
+    R3 --> S3 --> I3
+    R4 --> S4 --> I4
+    R5 --> S5 --> M5
+    I1 --> I2 & I4 & D1 & F2
+    I4 --> D1 & F2
+    I2 & I3 --> F1 --> F2
+    F1 & F2 --> M1 & M3
+    D2 --> M1 & M4
+    RAW -. audited by .-> M2 & M4
+    F2 & M3 & D2 --> STATS --> INV --> AI
+    F1 & F2 & D1 & M4 --> INV
+    M1 & M2 --> AI
+    M5 -. run_id .-> STATS & INV & AI
+    M1 & M2 & M5 & STATS & INV & AI --> APP
 ```
 
 ### Layers and grain
@@ -293,8 +358,8 @@ experiments analysed at once would need a file each, or a server. The step befor
 engines is to have the Python stages write Parquet that a second dbt phase models: dbt becomes
 the only writer, and `analysis.*` and `investigation.*` get contracts and lineage. Moving the
 dbt project to another warehouse means rewriting its DuckDB-flavoured SQL (`qualify`,
-`arg_min` / `arg_max`, `epoch_ms`, `to_days`, `quantile_cont`, and the `read_parquet` /
-`read_json` sources).
+`arg_min` / `arg_max`, `epoch_ms`, `to_days`, `quantile_cont`, column aliases reused later in
+the same `select`, and the `read_parquet` / `read_json` sources).
 
 The second limit is that staging is views over files, so every test and every downstream
 model re-reads and re-dedupes the JSONL. That is fine at 183,264 courier events. When it is
@@ -586,13 +651,15 @@ this README.
 Counts are not written here because they go stale: `dbt build` and `pytest` print them.
 
 - **dbt data tests.** Keys (single and compound), not-null, accepted values and relationships
-  on every layer, expression tests, enforced contracts on every mart, and thirteen singular
-  tests. Three of those check the hand-off from the generator (declared source schemas, JSON
-  keys, landed row counts), two check that orders and users add up across layers without the
-  generator's ground truth, and the rest cover the attribution window, CUPED covariate
-  leakage, summary ↔ fact and daily ↔ summary reconciliation, the delivery timeline,
-  allocation sums, variant data quality ↔ audit, and a sample ratio check that warns instead
-  of failing so a broken experiment can still be investigated.
+  on every layer, expression tests, a schema check on every Parquet source, enforced
+  contracts on every mart, and thirteen singular tests. Two of those check the hand-off from
+  the generator (the keys in the courier JSON files, and landed row counts against the
+  manifest), two check that orders and users add up across layers without the generator's
+  ground truth, and the rest cover the attribution window, CUPED covariate leakage,
+  summary ↔ fact and daily ↔ summary reconciliation, the daily mart's coverage of the
+  experiment window, the delivery timeline, allocation sums, variant data quality ↔ audit,
+  and a sample ratio check that warns instead of failing so a broken experiment can still be
+  investigated.
 - **pytest.** Generator determinism and scenario isolation, exact edge-case accounting,
   statistical reference checks, A/A calibration, sequential-testing guarantees, bootstrap and
   power calibration, investigation statistics (delta method, interaction vs cluster-robust OLS,
