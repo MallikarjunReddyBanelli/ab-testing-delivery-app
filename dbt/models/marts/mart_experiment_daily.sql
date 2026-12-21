@@ -24,62 +24,64 @@ days as (
 
 users as (
 
+    -- `covariate` is the CUPED covariate X; the sum_x* columns below are its sufficient statistics.
     select
-        f.experiment_id,
-        f.user_id,
-        f.variant_key,
-        f.variant,
-        cast(f.pre_experiment_orders_30d as double)                     as x,
-        date_diff('day', x.start_at, f.first_exposed_at) + 1            as exposure_day
-    from {{ ref('fct_experiment_user_metrics') }} as f
-    inner join experiments as x
-        on f.experiment_id = x.experiment_id
+        user_metrics.experiment_id,
+        user_metrics.user_id,
+        user_metrics.variant_key,
+        user_metrics.variant,
+        cast(user_metrics.pre_experiment_orders_30d as double)                      as covariate,
+        date_diff('day', experiments.start_at, user_metrics.first_exposed_at) + 1   as exposure_day
+    from {{ ref('fct_experiment_user_metrics') }} as user_metrics
+    inner join experiments
+        on user_metrics.experiment_id = experiments.experiment_id
 
 ),
 
 user_order_days as (
 
     select
-        o.experiment_id,
-        o.user_id,
-        date_diff('day', x.start_at, o.placed_at) + 1                   as order_day,
+        orders.experiment_id,
+        orders.user_id,
+        date_diff('day', experiments.start_at, orders.placed_at) + 1    as order_day,
         count(*)                                                        as placed,
-        count(*) filter (where o.is_canceled)                           as canceled,
-        count(o.delivery_duration_mins)                                 as delivered,
-        coalesce(sum(o.delivery_duration_mins), 0)                      as delivery_mins,
-        count(*) filter (where o.is_late_delivery)                      as late
-    from {{ ref('fct_orders') }} as o
-    inner join experiments as x
-        on o.experiment_id = x.experiment_id
-    group by o.experiment_id, o.user_id, order_day
+        count(*) filter (where orders.is_canceled)                      as canceled,
+        count(orders.delivery_duration_mins)                            as delivered,
+        sum(orders.delivery_duration_mins)                              as delivery_mins,
+        count(*) filter (where orders.is_late_delivery)                 as late
+    from {{ ref('fct_orders') }} as orders
+    inner join experiments
+        on orders.experiment_id = experiments.experiment_id
+    group by orders.experiment_id, orders.user_id, order_day
 
 ),
 
 user_days as (
 
-    -- One row per user per day since their first exposure, with cumulative outcomes.
+    -- One row per user per day since their first exposure, with cumulative outcomes. A day
+    -- without orders has no row in user_order_days, hence the coalesce inside each running sum.
     select
-        u.experiment_id,
-        u.variant_key,
-        u.variant,
-        d.day_index,
-        u.x,
-        sum(coalesce(od.placed, 0)) over w                              as placed,
-        sum(coalesce(od.canceled, 0)) over w                            as canceled,
-        sum(coalesce(od.delivered, 0)) over w                           as delivered,
-        cast(sum(coalesce(od.delivery_mins, 0)) over w as double)       as delivery_mins,
-        sum(coalesce(od.late, 0)) over w                                as late
-    from users as u
-    inner join days as d
-        on  u.experiment_id = d.experiment_id
-        and d.day_index >= u.exposure_day
-    left join user_order_days as od
-        on  u.experiment_id = od.experiment_id
-        and u.user_id = od.user_id
-        and d.day_index = od.order_day
+        users.experiment_id,
+        users.variant_key,
+        users.variant,
+        days.day_index,
+        users.covariate,
+        sum(coalesce(user_order_days.placed, 0)) over w                         as placed,
+        sum(coalesce(user_order_days.canceled, 0)) over w                       as canceled,
+        sum(coalesce(user_order_days.delivered, 0)) over w                      as delivered,
+        cast(sum(coalesce(user_order_days.delivery_mins, 0)) over w as double)  as delivery_mins,
+        sum(coalesce(user_order_days.late, 0)) over w                           as late
+    from users
+    inner join days
+        on  users.experiment_id = days.experiment_id
+        and days.day_index >= users.exposure_day
+    left join user_order_days
+        on  users.experiment_id = user_order_days.experiment_id
+        and users.user_id = user_order_days.user_id
+        and days.day_index = user_order_days.order_day
     window w as (
-        partition by u.experiment_id, u.user_id
-        order by d.day_index
+        partition by users.experiment_id, users.user_id
+        order by days.day_index
         rows between unbounded preceding and current row
     )
 
@@ -94,9 +96,9 @@ daily as (
         day_index,
         count(*)                                                        as users,
         count(*) filter (where placed > 0)                              as converted_users,
-        sum(x)                                                          as sum_x,
-        sum(x * x)                                                      as sum_x_sq,
-        sum(x) filter (where placed > 0)                                as sum_converted_x,
+        sum(covariate)                                                  as sum_x,
+        sum(covariate * covariate)                                      as sum_x_sq,
+        sum(covariate) filter (where placed > 0)                        as sum_converted_x,
         sum(placed)                                                     as orders_placed,
         sum(placed * placed)                                            as sum_placed_sq,
         sum(canceled)                                                   as orders_canceled,
@@ -116,33 +118,33 @@ daily as (
 )
 
 select
-    d.experiment_id,
-    d.variant_key,
-    d.variant,
-    d.day_index,
-    x.start_at + to_days(cast(d.day_index as integer))                  as as_of,
-    cast(d.users as bigint)                                             as users,
-    cast(d.converted_users as bigint)                                   as converted_users,
-    d.converted_users / d.users                                         as conversion_rate,
-    cast(d.orders_placed as bigint)                                     as orders_placed,
-    cast(d.orders_canceled as bigint)                                   as orders_canceled,
-    cast(d.orders_delivered as bigint)                                  as orders_delivered,
-    cast(d.orders_late as bigint)                                       as orders_late,
-    d.orders_canceled / nullif(d.orders_placed, 0)                      as order_cancel_rate,
-    d.total_delivery_mins / nullif(d.orders_delivered, 0)               as avg_delivery_duration_mins,
-    d.orders_late / nullif(d.orders_delivered, 0)                       as late_delivery_rate,
-    d.sum_x,
-    d.sum_x_sq,
-    coalesce(d.sum_converted_x, 0)                                      as sum_converted_x,
-    cast(d.sum_placed_sq as double)                                     as sum_placed_sq,
-    cast(d.sum_canceled_sq as double)                                   as sum_canceled_sq,
-    cast(d.sum_placed_canceled as double)                               as sum_placed_canceled,
-    cast(d.sum_delivered_sq as double)                                  as sum_delivered_sq,
-    d.total_delivery_mins,
-    d.sum_delivery_mins_sq,
-    d.sum_delivered_delivery_mins,
-    cast(d.sum_late_sq as double)                                       as sum_late_sq,
-    cast(d.sum_delivered_late as double)                                as sum_delivered_late
-from daily as d
-inner join experiments as x
-    on d.experiment_id = x.experiment_id
+    daily.experiment_id,
+    daily.variant_key,
+    daily.variant,
+    daily.day_index,
+    experiments.start_at + to_days(cast(daily.day_index as integer))    as as_of,
+    cast(daily.users as bigint)                                         as users,
+    cast(daily.converted_users as bigint)                               as converted_users,
+    daily.converted_users / daily.users                                 as conversion_rate,
+    cast(daily.orders_placed as bigint)                                 as orders_placed,
+    cast(daily.orders_canceled as bigint)                               as orders_canceled,
+    cast(daily.orders_delivered as bigint)                              as orders_delivered,
+    cast(daily.orders_late as bigint)                                   as orders_late,
+    daily.orders_canceled / nullif(daily.orders_placed, 0)              as order_cancel_rate,
+    daily.total_delivery_mins / nullif(daily.orders_delivered, 0)       as avg_delivery_duration_mins,
+    daily.orders_late / nullif(daily.orders_delivered, 0)               as late_delivery_rate,
+    daily.sum_x,
+    daily.sum_x_sq,
+    coalesce(daily.sum_converted_x, 0)                                  as sum_converted_x,
+    cast(daily.sum_placed_sq as double)                                 as sum_placed_sq,
+    cast(daily.sum_canceled_sq as double)                               as sum_canceled_sq,
+    cast(daily.sum_placed_canceled as double)                           as sum_placed_canceled,
+    cast(daily.sum_delivered_sq as double)                              as sum_delivered_sq,
+    daily.total_delivery_mins,
+    daily.sum_delivery_mins_sq,
+    daily.sum_delivered_delivery_mins,
+    cast(daily.sum_late_sq as double)                                   as sum_late_sq,
+    cast(daily.sum_delivered_late as double)                            as sum_delivered_late
+from daily
+inner join experiments
+    on daily.experiment_id = experiments.experiment_id

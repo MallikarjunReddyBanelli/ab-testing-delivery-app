@@ -15,8 +15,7 @@ parsed as (
         -- Legacy courier app builds send epoch milliseconds instead of ISO-8601 strings.
         regexp_full_match(trim(event_at), '[0-9]{12,14}')       as had_epoch_timestamp,
         case
-            when regexp_full_match(trim(event_at), '[0-9]{12,14}')
-                then epoch_ms(cast(trim(event_at) as bigint))
+            when had_epoch_timestamp then epoch_ms(cast(trim(event_at) as bigint))
             else cast(trim(event_at) as timestamp)
         end                                                     as event_at,
         cast(ingested_at as timestamp)                          as ingested_at,

@@ -59,8 +59,9 @@ models:
                 field: variant_key
       - name: daypart
         description: >
-          breakfast 06-10, lunch 11-13, afternoon 14-16, dinner_peak 17-20, late_night 21-05
-          (hour of placed_at, market-local). Used by the investigation's segment search.
+          breakfast 06-10, lunch 11-13, afternoon 14-16, dinner_peak 17-20, late_night 21-05,
+          by the hour of placed_at on the project's single UTC clock (cities have no time
+          zones). Used by the investigation's segment search.
         data_tests:
           - not_null
           - accepted_values:

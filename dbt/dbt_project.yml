@@ -7,9 +7,8 @@ model-paths: ["models"]
 seed-paths: ["seeds"]
 test-paths: ["tests"]
 macro-paths: ["macros"]
-analysis-paths: ["analyses"]
 target-path: "target"
-clean-targets: ["target", "dbt_packages", "logs"]
+clean-targets: ["target", "logs"]
 
 flags:
   send_anonymous_usage_stats: false  # fully offline, no telemetry

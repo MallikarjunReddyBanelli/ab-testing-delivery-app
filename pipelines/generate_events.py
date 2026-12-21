@@ -72,13 +72,16 @@ APP_VERSIONS: dict[str, tuple[np.ndarray, np.ndarray]] = {
 SRM_BUGGY_PLATFORM = "android"
 SRM_BUGGY_APP_VERSION = "8.12.0"
 
-# Behavioural parameters (minutes, probabilities). Documented in the README.
+# Behavioural parameters (probabilities). These are the only place they are written down.
 BASE_CANCEL_RATE = 0.035
 TREATMENT_CANCEL_UPLIFT = 0.0  # healthy scenario: no true effect on cancellations
 # --cancel-spike: the badge promises windows restaurants cannot keep at the dinner rush, so
 # treated food orders placed 17:00-20:59 are canceled far more often. Nothing else changes.
 SPIKE_SEGMENT_CANCEL_UPLIFT = 0.20
-DINNER_PEAK_HOURS = (17, 21)  # [start, end) hour of day, event timestamps are market-local
+# [start, end) hour of day on the one clock every timestamp uses (UTC). Cities have no time
+# zones here, and orders are spread evenly over the day, so this is a band of hours rather
+# than a demand peak. dbt repeats the band in fct_orders.sql (`daypart`): change both.
+DINNER_PEAK_HOURS = (17, 21)
 MS_PER_HOUR = 3_600_000
 FAILED_DELIVERY_RATE = 0.004
 BACKGROUND_USER_SHARE = 0.08
