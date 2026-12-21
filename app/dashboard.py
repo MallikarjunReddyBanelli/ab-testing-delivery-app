@@ -44,17 +44,13 @@ DECISION_STYLE = {
     "rollback": ("error", "⛔"),
 }
 
-FUNNEL_SQL = """
-select
-    variant,
-    count(*)                                                    as exposed,
-    sum(conversion_flag)                                        as placed_an_order,
-    count(*) filter (where orders_completed > 0)                as completed_an_order,
-    count(*) filter (where orders_delivered - orders_late > 0)  as got_an_on_time_delivery
-from marts.fct_experiment_user_metrics
-group by variant
-order by variant
-"""
+# The app defines no metrics: each funnel stage is a column of marts.mart_experiment_summary.
+FUNNEL_COLUMNS = {
+    "users": "exposed",
+    "converted_users": "placed_an_order",
+    "users_with_completed_order": "completed_an_order",
+    "users_with_on_time_delivery": "got_an_on_time_delivery",
+}
 FUNNEL_STAGES = {
     "exposed": "Exposed at checkout",
     "placed_an_order": "Placed an order",
@@ -71,12 +67,15 @@ def _mtime(path: Path) -> float:
 def load_warehouse(db_path: str, version: float) -> dict:
     con = duckdb.connect(db_path, read_only=True)
     try:
+        summary = con.execute(
+            "select * from marts.mart_experiment_summary order by is_control desc"
+        ).df()
         return {
             "run_id": con.execute("select run_id from marts.mart_pipeline_run").fetchone()[0],
-            "summary": con.execute(
-                "select * from marts.mart_experiment_summary order by is_control desc"
-            ).df(),
-            "funnel": con.execute(FUNNEL_SQL).df(),
+            "summary": summary,
+            "funnel": summary[["variant", *FUNNEL_COLUMNS]]
+            .rename(columns=FUNNEL_COLUMNS)
+            .sort_values("variant", ignore_index=True),
             "audit": con.execute(
                 """
                 select source_table, check_name, action, description, affected_rows

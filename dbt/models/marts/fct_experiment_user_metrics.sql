@@ -39,12 +39,9 @@ select
     coalesce(r.orders_delivered, 0)                             as orders_delivered,
     coalesce(r.orders_late, 0)                                  as orders_late,
     case when coalesce(r.orders_placed, 0) > 0 then 1 else 0 end as conversion_flag,
+    case when coalesce(r.orders_completed, 0) > 0 then 1 else 0 end as completed_flag,
     cast(coalesce(r.net_order_value, 0) as double)              as net_order_value,
     cast(coalesce(r.total_delivery_mins, 0) as double)          as total_delivery_mins,
-    case
-        when r.orders_delivered > 0 then r.total_delivery_mins / r.orders_delivered
-    end                                                         as delivery_duration_mins,
-    coalesce(r.orders_canceled, 0) > 0                          as is_canceled,
     p.pre_experiment_orders_30d,
     p.pre_experiment_net_value_30d
 from users as u

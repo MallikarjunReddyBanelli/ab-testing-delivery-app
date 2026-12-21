@@ -227,3 +227,21 @@ def test_results_are_persisted_for_sql_citations(healthy):
     )
     assert stored == pytest.approx(m["abs_diff"], rel=1e-12)
     assert healthy.scalar("select count(*) from analysis.srm_checks") == 4
+
+
+@pytest.mark.parametrize("name", ["healthy", "srm", "cancel_spike", "flat"])
+def test_engine_levels_equal_the_summary_mart(scenarios, name):
+    """Each metric is defined twice: as SQL in mart_experiment_summary and as a numerator /
+    denominator pair in stats_engine.METRICS. The dashboard and the memo print the mart's level
+    next to the engine's difference, so the two definitions must give the same number."""
+    scenario = scenarios.get(name)
+    stats_ = scenario.stats()
+    with scenario.connect() as con:
+        summary = con.execute("select * from marts.mart_experiment_summary").df()
+    summary = summary.set_index("variant")
+    raw = [m for m in stats_["metrics"] if m["estimator"] == "raw"]
+    assert len(raw) == 8
+    for m in raw:
+        for arm, value in (("control", m["control_value"]), ("treatment", m["treatment_value"])):
+            mart_value = float(summary.at[stats_[arm], m["metric"]])
+            assert mart_value == pytest.approx(value, rel=1e-9), (m["metric"], arm)

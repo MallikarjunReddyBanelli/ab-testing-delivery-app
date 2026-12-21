@@ -453,7 +453,6 @@ def run_analysis(con: duckdb.DuckDBPyConnection, policy: DecisionPolicy) -> Anal
         "select * from marts.fct_experiment_user_metrics where experiment_id = ?",
         [experiment_id],
     )
-    users["completed_flag"] = (users["orders_completed"] > 0).astype(int)
     daily = query_df(
         con,
         "select * from marts.mart_experiment_daily where experiment_id = ? order by day_index",

@@ -113,11 +113,14 @@ models:
           - expression_is_true:
               arguments:
                 expression: "net_order_value >= 0"
-      - name: delivery_duration_mins
-        description: Mean delivery minutes over the user's delivered orders; null if none.
-      - name: is_canceled
-        description: True if any of the user's attributed orders was canceled.
-        data_tests: [not_null]
+      - name: completed_flag
+        description: 1 if at least one of the user's attributed orders was not canceled, else 0.
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: [0, 1]
+                quote: false
       - name: pre_experiment_orders_30d
         description: CUPED covariate. Completed orders in the 30 days before the start.
         data_tests: [not_null]
@@ -129,6 +132,7 @@ models:
               and orders_delivered <= orders_completed
               and orders_late <= orders_delivered
               and conversion_flag = (case when orders_placed > 0 then 1 else 0 end)
+              and completed_flag = (case when orders_completed > 0 then 1 else 0 end)
 
   - name: mart_experiment_summary
     description: Variant-level rollup for BI and the decision memo. One row per variant.
