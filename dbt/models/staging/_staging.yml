@@ -121,3 +121,18 @@ models:
           - expression_is_true:
               arguments:
                 expression: "net_order_value >= 0"
+
+  - name: stg_landing_manifest
+    description: The generator's manifest for the batch in data/raw. One row.
+    columns:
+      - name: run_id
+        description: Digest of the batch's file hashes. Equal files give an equal id.
+        data_tests: [unique, not_null]
+      - name: landed_user_exposures
+        data_tests: [not_null]
+      - name: landed_checkout_orders
+        data_tests: [not_null]
+      - name: landed_courier_deliveries
+        data_tests: [not_null]
+      - name: landed_user_pre_experiment_history
+        data_tests: [not_null]

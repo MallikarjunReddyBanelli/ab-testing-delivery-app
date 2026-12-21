@@ -234,6 +234,12 @@ def _sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def _run_id(file_hashes: dict[str, str]) -> str:
+    """Identity of a landed batch: a digest of its file hashes, so equal data gets an equal id."""
+    payload = json.dumps(file_hashes, sort_keys=True).encode()
+    return hashlib.sha256(payload).hexdigest()[:16]
+
+
 # --------------------------------------------------------------------------- generation
 
 
@@ -650,7 +656,9 @@ def generate(cfg: ScenarioConfig, out_dir: Path, experiment: Experiment | None =
         [p for p in out_dir.glob("*.parquet")] + sorted(courier_dir.glob("*.jsonl")),
         key=lambda p: p.relative_to(out_dir).as_posix(),
     )
+    file_hashes = {p.relative_to(out_dir).as_posix(): _sha256(p) for p in files}
     manifest = {
+        "run_id": _run_id(file_hashes),
         "generator_version": GENERATOR_VERSION,
         "scenario": cfg.scenario,
         "config": asdict(cfg),
@@ -671,7 +679,7 @@ def generate(cfg: ScenarioConfig, out_dir: Path, experiment: Experiment | None =
         },
         "ground_truth": dict(sorted(truth.items())),
         "root_causes": root_causes(cfg),
-        "files": {p.relative_to(out_dir).as_posix(): _sha256(p) for p in files},
+        "files": file_hashes,
     }
     (out_dir / "_manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
     return manifest

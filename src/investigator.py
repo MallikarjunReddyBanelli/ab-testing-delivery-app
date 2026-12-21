@@ -78,7 +78,7 @@ from src.investigation_tools import (
 from src.llm_providers import LLMProvider, OfflineProvider, ProviderUnavailable, get_provider
 from src.memo_schema import Citation, Fact
 from src.stats_engine import AnalysisResult
-from src.warehouse import write_table
+from src.warehouse import connect, require_same_run, write_table
 
 LOG = logging.getLogger("investigator")
 
@@ -200,6 +200,7 @@ class RootCause(BaseModel):
 
 
 class InvestigationRun(BaseModel):
+    run_id: str  # the batch of the statistics this investigation explains
     experiment_id: str
     triggers: list[Trigger]
     budget: int
@@ -1223,6 +1224,8 @@ def run_investigation(
     max_attempts: int = 2,
     unavailable_reason: str | None = None,
 ) -> InvestigationRun:
+    with connect(db_path) as con:
+        require_same_run(con, "stats_results.json", stats.run_id)
     triggers = detect_triggers(stats, policy)
     tool_ctx = tool_context(stats, policy)
     cfg = policy.investigation
@@ -1293,6 +1296,7 @@ def run_investigation(
                     raise RuntimeError(f"the offline report failed validation: {problems}")
             root_causes = extract_root_causes(report, rctx)
     return InvestigationRun(
+        run_id=stats.run_id,
         experiment_id=stats.experiment_id,
         triggers=triggers,
         budget=cfg.max_tool_calls,

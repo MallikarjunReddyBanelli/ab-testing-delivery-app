@@ -43,3 +43,16 @@ sources:
           that must not leak into the covariate.
         meta:
           external_location: "read_parquet('{{ env_var('RAW_DATA_DIR', '../data/raw') }}/user_pre_experiment_history.parquet')"
+
+      - name: landing_manifest
+        description: >
+          `_manifest.json`, written by the generator after the data files. It carries the batch
+          identity (`run_id`, a digest of the file hashes) and the row counts the generator says
+          it landed. dbt stamps the first on the warehouse and checks the second against what it
+          actually read.
+        meta:
+          external_location: >-
+            read_json('{{ env_var('RAW_DATA_DIR', '../data/raw') }}/_manifest.json',
+              columns = struct_pack(run_id := 'VARCHAR', scenario := 'VARCHAR',
+                                    generator_version := 'VARCHAR',
+                                    row_counts := 'STRUCT(user_exposures BIGINT, checkout_orders BIGINT, courier_deliveries BIGINT, user_pre_experiment_history BIGINT)'))

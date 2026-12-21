@@ -50,7 +50,7 @@ from src.llm_providers import (
 )
 from src.memo_schema import DecisionMemo, EvidencePack, Fact, ReadoutRequest
 from src.stats_engine import AnalysisResult
-from src.warehouse import write_table
+from src.warehouse import require_same_run, write_table
 
 LOG = logging.getLogger("ai_readout")
 
@@ -116,6 +116,7 @@ class AttemptLog(BaseModel):
 
 
 class Readout(BaseModel):
+    run_id: str  # the batch of the statistics this memo is written from
     experiment_id: str
     decision: Literal["ship", "iterate", "rollback"]
     memo: DecisionMemo
@@ -718,6 +719,9 @@ def generate_readout(
 ) -> Readout:
     verdict = evaluate_policy(stats, policy)
     with citation_connection(db_path) as con:
+        require_same_run(con, "stats_results.json", stats.run_id)
+        if investigation is not None:
+            require_same_run(con, "investigation.json", investigation.run_id)
         evidence = build_evidence(con, stats, investigation)
         request = ReadoutRequest(
             system=SYSTEM_PROMPT,
@@ -750,6 +754,7 @@ def generate_readout(
             )
             if memo is not None and not issues:
                 return Readout(
+                    run_id=stats.run_id,
                     experiment_id=stats.experiment_id,
                     decision=memo.decision,
                     memo=memo,
@@ -776,6 +781,7 @@ def generate_readout(
             "%s failed validation %d times; using the offline memo", provider.name, max_attempts
         )
         return Readout(
+            run_id=stats.run_id,
             experiment_id=stats.experiment_id,
             decision=memo.decision,
             memo=memo,

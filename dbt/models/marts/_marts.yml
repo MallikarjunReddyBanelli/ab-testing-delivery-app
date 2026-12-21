@@ -237,3 +237,11 @@ models:
           - expression_is_true:
               arguments:
                 expression: "affected_rows >= 0"
+
+  - name: mart_pipeline_run
+    description: >
+      The landed batch the marts were built from. One row. Python stamps `run_id` on everything
+      it writes, and readers refuse to combine artifacts from different batches.
+    columns:
+      - name: run_id
+        data_tests: [unique, not_null]

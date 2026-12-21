@@ -61,7 +61,7 @@ from src.reliability import (
     winsorized_cuped,
 )
 from src.sequential import monitor, simulate_peeking
-from src.warehouse import connect, query_df, write_table
+from src.warehouse import connect, query_df, warehouse_run_id, write_table
 
 __all__ = [
     "AnalysisResult",
@@ -120,6 +120,7 @@ class BalanceCheck(BaseModel):
 
 
 class AnalysisResult(BaseModel):
+    run_id: str  # marts.mart_pipeline_run: the landed batch these numbers were computed from
     experiment_id: str
     experiment_name: str
     control: str
@@ -492,6 +493,7 @@ def run_analysis(con: duckdb.DuckDBPyConnection, policy: DecisionPolicy) -> Anal
     )
 
     return AnalysisResult(
+        run_id=warehouse_run_id(con),
         experiment_id=experiment_id,
         experiment_name=str(control_row["experiment_name"]),
         control=control,
@@ -534,6 +536,7 @@ def persist(
         [
             {
                 "experiment_id": exp,
+                "run_id": result.run_id,
                 "alpha": result.alpha,
                 "ci_level": 1 - result.alpha,
                 "power": result.power,

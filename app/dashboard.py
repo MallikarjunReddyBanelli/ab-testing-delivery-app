@@ -68,10 +68,11 @@ def _mtime(path: Path) -> float:
 
 
 @st.cache_data(show_spinner=False)
-def load_warehouse(db_path: str, version: float) -> dict[str, pd.DataFrame]:
+def load_warehouse(db_path: str, version: float) -> dict:
     con = duckdb.connect(db_path, read_only=True)
     try:
         return {
+            "run_id": con.execute("select run_id from marts.mart_pipeline_run").fetchone()[0],
             "summary": con.execute(
                 "select * from marts.mart_experiment_summary order by is_control desc"
             ).df(),
@@ -909,6 +910,23 @@ def main() -> None:
         if investigation_path.exists()
         else None
     )
+    # The reports are files and the marts are tables: nothing but `run_id` ties them together.
+    stale = [
+        path.name
+        for path, artifact in (
+            (stats_path, stats),
+            (memo_path, readout),
+            (investigation_path, investigation),
+        )
+        if artifact is not None and artifact.get("run_id") != data["run_id"]
+    ]
+    if stale:
+        st.title("🚚 ETA promise at checkout")
+        st.error(
+            f"{', '.join(stale)} were computed from a different data batch than the warehouse "
+            f"holds (batch `{data['run_id']}`). Run `make analyze`, then refresh."
+        )
+        st.stop()
 
     render_header(stats, readout, data["summary"])
     tabs = st.tabs(
