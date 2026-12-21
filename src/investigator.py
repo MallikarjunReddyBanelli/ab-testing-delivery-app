@@ -78,7 +78,7 @@ from src.investigation_tools import (
 from src.llm_providers import LLMProvider, OfflineProvider, ProviderUnavailable, get_provider
 from src.memo_schema import Citation, Fact
 from src.stats_engine import AnalysisResult
-from src.warehouse import connect, require_same_run, write_table
+from src.warehouse import connect, require_same_run, rows_frame, write_table
 
 LOG = logging.getLogger("investigator")
 
@@ -1175,12 +1175,6 @@ def _write_tables(db_path: Path, tables: dict[str, pd.DataFrame]) -> None:
         con.close()
 
 
-def _rows_frame(rows: list[BaseModel], model: type[BaseModel]) -> pd.DataFrame:
-    if rows:
-        return pd.DataFrame([r.model_dump() for r in rows])
-    return pd.DataFrame({name: pd.Series(dtype="object") for name in model.model_fields})
-
-
 def persist_results(
     db_path: Path, triggers: list[Trigger], executed: list[ToolResult], rounds: list[RoundLog]
 ) -> None:
@@ -1201,17 +1195,15 @@ def persist_results(
     _write_tables(
         db_path,
         {
-            "triggers": pd.DataFrame(
-                [t.model_dump() for t in triggers], columns=["name", "severity", "metric", "reason"]
-            ),
+            "triggers": rows_frame(triggers, Trigger),
             "tool_calls": calls,
-            "srm_segments": _rows_frame([r for x in executed for r in x.srm], SrmSegmentRow),
-            "segment_effects": _rows_frame(
+            "srm_segments": rows_frame([r for x in executed for r in x.srm], SrmSegmentRow),
+            "segment_effects": rows_frame(
                 [r for x in executed for r in x.effects], SegmentEffectRow
             ),
-            "quality_by_variant": _rows_frame([r for x in executed for r in x.quality], QualityRow),
-            "stage_balance": _rows_frame([r for x in executed for r in x.stages], StageRow),
-            "trend": _rows_frame([r for x in executed for r in x.trend], TrendRow),
+            "quality_by_variant": rows_frame([r for x in executed for r in x.quality], QualityRow),
+            "stage_balance": rows_frame([r for x in executed for r in x.stages], StageRow),
+            "trend": rows_frame([r for x in executed for r in x.trend], TrendRow),
         },
     )
 

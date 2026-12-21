@@ -75,3 +75,37 @@ def test_srm_drop_shows_up_as_missing_treatment_users(scenarios):
     already_excluded = healthy.truth["crossover_users"] - srm.truth["crossover_users"]
     missing = healthy.scalar(query.format("treatment")) - srm.scalar(query.format("treatment"))
     assert missing == srm.truth["srm_dropped_users"] - already_excluded
+
+
+INVESTIGATION_ROW_TABLES = (
+    "triggers",
+    "srm_segments",
+    "segment_effects",
+    "quality_by_variant",
+    "stage_balance",
+    "trend",
+)
+
+
+def _investigation_schema(scenario) -> list[tuple[str, str, str]]:
+    with scenario.connect() as con:
+        return con.execute(
+            """
+            select table_name, column_name, data_type
+            from information_schema.columns
+            where table_schema = 'investigation' and list_contains(?, table_name)
+            order by table_name, ordinal_position
+            """,
+            [list(INVESTIGATION_ROW_TABLES)],
+        ).fetchall()
+
+
+def test_investigation_tables_have_the_same_schema_whether_or_not_a_tool_ran(scenarios):
+    # healthy never calls the SRM tool, so its srm_segments table is empty; srm fills it.
+    healthy, srm = scenarios.get("healthy"), scenarios.get("srm")
+    assert healthy.scalar("select count(*) from investigation.srm_segments") == 0
+    assert srm.scalar("select count(*) from investigation.srm_segments") > 0
+    schema = _investigation_schema(healthy)
+    assert {table for table, _, _ in schema} == set(INVESTIGATION_ROW_TABLES)
+    assert schema == _investigation_schema(srm)
+    assert all(data_type != '"NULL"' for _, _, data_type in schema)

@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
+from types import UnionType
+from typing import Literal, Union, get_args, get_origin
 
 import duckdb
 import pandas as pd
+from pydantic import BaseModel
 
 from src.config import get_settings
 
@@ -50,6 +53,31 @@ def require_same_run(con: duckdb.DuckDBPyConnection, artifact: str, run_id: str)
             f"{artifact} was computed from batch {run_id}, but the warehouse holds batch "
             f"{current}: re-run `make analyze`"
         )
+
+
+_PANDAS_DTYPE = {str: "string", int: "Int64", float: "float64", bool: "boolean"}
+
+
+def _column_dtype(annotation: object) -> str:
+    """pandas dtype for a Pydantic field annotation, `X | None` and `Literal[...]` included."""
+    if get_origin(annotation) is Literal:
+        return "string"
+    members = [arg for arg in get_args(annotation) if arg is not type(None)]
+    if get_origin(annotation) in (Union, UnionType) and len(members) == 1:
+        return _column_dtype(members[0])
+    return _PANDAS_DTYPE.get(annotation, "string")
+
+
+def rows_frame(rows: Sequence[BaseModel], model: type[BaseModel]) -> pd.DataFrame:
+    """Rows of `model` as a frame whose column types come from the model, not from the data.
+
+    DuckDB types a table from the frame it is created from, and a frame with no rows has
+    nothing to infer from: its columns arrive as type "NULL". Typing from the model keeps a
+    table's schema the same whether a run produced a thousand rows for it or none.
+    """
+    dtypes = {name: _column_dtype(field.annotation) for name, field in model.model_fields.items()}
+    frame = pd.DataFrame([row.model_dump() for row in rows], columns=list(dtypes))
+    return frame.astype(dtypes)
 
 
 def write_table(con: duckdb.DuckDBPyConnection, schema: str, table: str, df: pd.DataFrame) -> None:
