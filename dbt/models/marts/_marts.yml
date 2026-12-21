@@ -59,6 +59,12 @@ models:
         data_tests: [not_null]
       - name: experiment_id
         data_type: varchar
+      - name: variant
+        data_type: varchar
+        description: >
+          The variant of the first exposure. For a crossover user this is only the first of the
+          variants they were logged in.
+        data_tests: [not_null]
       - name: platform
         data_type: varchar
         description: As logged on the first exposure; later exposures are ignored.

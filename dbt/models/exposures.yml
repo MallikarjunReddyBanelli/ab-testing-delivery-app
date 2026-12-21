@@ -15,6 +15,7 @@ exposures:
       - ref('mart_experiment_daily')
       - ref('fct_experiment_user_metrics')
       - ref('mart_data_quality_audit')
+      - ref('mart_pipeline_run')
     owner:
       name: Mallikarjun Reddy Banelli
 
@@ -30,6 +31,9 @@ exposures:
       - ref('mart_experiment_summary')
       - ref('mart_experiment_daily')
       - ref('fct_experiment_user_metrics')
+      - ref('dim_experiment_variants')
+      - ref('mart_data_quality_audit')
+      - ref('mart_pipeline_run')
     owner:
       name: Mallikarjun Reddy Banelli
 
@@ -47,6 +51,5 @@ exposures:
       - ref('dim_users')
       - ref('dim_experiment_variants')
       - ref('mart_data_quality_by_variant')
-      - ref('int_experiment_assignments')
     owner:
       name: Mallikarjun Reddy Banelli

@@ -533,9 +533,11 @@ def run_data_quality_by_variant(wh: Warehouse, call_id: str) -> list[QualityRow]
 
 STAGES = (
     (
+        # dim_users is every assigned user (crossovers included). It is a table built in the
+        # same `dbt build` as the fact below; the intermediate view it comes from is a live
+        # query over data/raw and can already show the next batch.
         "logged_exposures",
-        "select variant, count(*) from intermediate.int_experiment_assignments "
-        "where experiment_id = ? group by variant",
+        "select variant, count(*) from marts.dim_users where experiment_id = ? group by variant",
     ),
     (
         "analysed_users",
