@@ -3,6 +3,9 @@ procedures are checked for calibration: false-positive rate under A/A and CI cov
 
 from __future__ import annotations
 
+import shutil
+
+import duckdb
 import numpy as np
 import pytest
 import statsmodels.api as sm
@@ -15,6 +18,7 @@ from src.stats_engine import (
     cuped,
     minimum_detectable_effect,
     ratio_delta_test,
+    run_analysis,
     srm_test,
     standardized_mean_difference,
     two_proportion_ztest,
@@ -227,6 +231,27 @@ def test_results_are_persisted_for_sql_citations(healthy):
     )
     assert stored == pytest.approx(m["abs_diff"], rel=1e-12)
     assert healthy.scalar("select count(*) from analysis.srm_checks") == 4
+
+
+def test_statistics_do_not_depend_on_the_physical_row_order(healthy, tmp_path):
+    """A table has no row order, and DuckDB writes the user fact in a different order on every
+    build. The bootstrap resamples users by position, so the engine has to sort what it reads:
+    the same users in another physical order must give the same statistics, bit for bit."""
+    shuffled = tmp_path / "shuffled.duckdb"
+    shutil.copy(healthy.duckdb_path, shuffled)
+    with duckdb.connect(str(shuffled)) as con:
+        con.execute(
+            """
+            create or replace table marts.fct_experiment_user_metrics as
+            select * from marts.fct_experiment_user_metrics order by hash(user_id)
+            """
+        )
+    policy = load_policy()
+    with duckdb.connect(str(healthy.duckdb_path), read_only=True) as con:
+        baseline = run_analysis(con, policy)
+    with duckdb.connect(str(shuffled), read_only=True) as con:
+        reordered = run_analysis(con, policy)
+    assert reordered.model_dump_json() == baseline.model_dump_json()
 
 
 @pytest.mark.parametrize("name", ["healthy", "srm", "cancel_spike", "flat"])

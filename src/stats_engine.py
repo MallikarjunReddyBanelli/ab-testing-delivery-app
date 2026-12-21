@@ -448,14 +448,24 @@ def run_analysis(con: duckdb.DuckDBPyConnection, policy: DecisionPolicy) -> Anal
     expected_share = float(treatment_row["expected_allocation"])
     start, end = pd.Timestamp(control_row["start_at"]), pd.Timestamp(control_row["end_at"])
 
+    # A table has no row order, and the bootstrap resamples users by position: without the
+    # ORDER BY, each rebuild of the warehouse hands the same seed a different set of users.
     users = query_df(
         con,
-        "select * from marts.fct_experiment_user_metrics where experiment_id = ?",
+        """
+        select * from marts.fct_experiment_user_metrics
+        where experiment_id = ?
+        order by user_id
+        """,
         [experiment_id],
     )
     daily = query_df(
         con,
-        "select * from marts.mart_experiment_daily where experiment_id = ? order by day_index",
+        """
+        select * from marts.mart_experiment_daily
+        where experiment_id = ?
+        order by day_index, variant
+        """,
         [experiment_id],
     )
     c = users[users["variant"] == control]

@@ -274,6 +274,7 @@ inner join (
 ) as v
     on f.experiment_id = v.experiment_id
 where f.experiment_id = ?
+order by f.user_id
 """
 
 ORDER_SEGMENTS_SQL = """

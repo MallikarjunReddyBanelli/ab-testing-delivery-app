@@ -21,10 +21,13 @@ select
     o.order_status,
     o.is_canceled,
     o.canceled_at,
-    cast(o.gross_order_value as double)                         as gross_order_value,
-    cast(o.discount_amount as double)                           as discount_amount,
-    cast(o.net_order_value as double)                           as net_order_value,
-    cast(o.delivery_fee as double)                              as delivery_fee,
+    -- Money stays DECIMAL here. Sums of DECIMAL are exact whatever order DuckDB's threads add
+    -- them in; fct_experiment_user_metrics casts to DOUBLE once, after aggregating, because
+    -- that is the type the statistics need.
+    o.gross_order_value,
+    o.discount_amount,
+    o.net_order_value,
+    o.delivery_fee,
     o.promised_eta_mins,
     d.courier_id,
     d.courier_assigned_at,
