@@ -89,6 +89,17 @@ models:
       - name: courier_event_id
         data_tests: [unique, not_null]
       - name: order_id
+        description: Every courier event must belong to an order in the CDC feed.
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('stg_checkout_orders')
+                field: order_id
+      - name: courier_id
+        description: >
+          The generator assigns one courier per order and never leaves it empty, so NULL here
+          means the field went missing upstream, not that an order is unassigned.
         data_tests: [not_null]
       - name: event_type
         data_tests:

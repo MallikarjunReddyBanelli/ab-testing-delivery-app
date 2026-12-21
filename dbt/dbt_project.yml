@@ -31,6 +31,10 @@ models:
     marts:
       +schema: marts
       +materialized: table
+      # The serving boundary. Python and the dashboard read these tables by column name, so
+      # every mart declares its columns and types in _marts.yml and dbt enforces them.
+      +contract:
+        enforced: true
 
 seeds:
   ab_testing_delivery:

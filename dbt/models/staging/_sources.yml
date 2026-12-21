@@ -1,33 +1,104 @@
 version: 2
 
+# The hand-off from Python to dbt. pipelines/generate_events.py writes these files with the
+# pyarrow schemas at the bottom of generate(); the `columns:` below are the same schemas as dbt
+# sees them, and `landed_schema_matches` fails the build when the two disagree. dbt-duckdb
+# reads the files in place through `external_location`; nothing is copied into the warehouse.
 sources:
   - name: raw
-    description: >
-      Raw event logs landed by `pipelines/generate_events.py` as local Parquet / JSONL files.
-      dbt-duckdb reads them in place through `external_location`; nothing is copied.
+    description: Raw event logs landed as local Parquet / JSONL files under RAW_DATA_DIR.
     tables:
       - name: user_exposures
         description: >
           Client-side exposure events fired when a user reaches the checkout screen with the
-          experiment flag. Contains replayed events and inconsistent variant labels.
+          experiment flag. Grain: one row per delivery of an event, so a replayed event appears
+          more than once with the same `event_id`.
         meta:
           external_location: "read_parquet('{{ env_var('RAW_DATA_DIR', '../data/raw') }}/user_exposures.parquet')"
+        data_tests:
+          - landed_schema_matches:
+              arguments:
+                source_name: raw
+                table_name: user_exposures
+        columns:
+          - name: event_id
+            data_type: varchar
+            description: Client-generated id. Not unique in the file (replays).
+          - name: user_id
+            data_type: varchar
+          - name: experiment_id
+            data_type: varchar
+          - name: variant
+            data_type: varchar
+            description: As the client logged it; casing and whitespace vary.
+          - name: exposed_at
+            data_type: timestamp
+            description: Client time of the exposure, UTC, no zone.
+          - name: received_at
+            data_type: timestamp
+            description: Server receipt time. Later for a replay of the same event.
+          - name: platform
+            data_type: varchar
+          - name: city
+            data_type: varchar
+          - name: app_version
+            data_type: varchar
 
       - name: checkout_orders
         description: >
-          Order change-data-capture rows: one `placed` row per order plus a `canceled` row when
-          the order is canceled later. Contains replayed CDC events.
+          Order change-data-capture rows. Grain: one row per delivery of a CDC event; an order
+          has a `placed` event and, if it was canceled later, a `canceled` event. The feed has
+          no log sequence number, so staging orders an order's events by `updated_at`.
         meta:
           external_location: "read_parquet('{{ env_var('RAW_DATA_DIR', '../data/raw') }}/checkout_orders.parquet')"
+        data_tests:
+          - landed_schema_matches:
+              arguments:
+                source_name: raw
+                table_name: checkout_orders
+        columns:
+          - name: order_event_id
+            data_type: varchar
+            description: Id of the CDC event. Not unique in the file (replays).
+          - name: order_id
+            data_type: varchar
+          - name: user_id
+            data_type: varchar
+          - name: status
+            data_type: varchar
+            description: placed | canceled.
+          - name: placed_at
+            data_type: timestamp
+          - name: updated_at
+            data_type: timestamp
+            description: Equals placed_at on the `placed` event; the cancellation time otherwise.
+          - name: order_type
+            data_type: varchar
+            description: food | parcel.
+          - name: gross_order_value
+            data_type: double
+            description: Item subtotal in USD. Lands as a float; staging casts it to DECIMAL(12, 2).
+          - name: discount_amount
+            data_type: double
+          - name: delivery_fee
+            data_type: double
+          - name: promised_eta_mins
+            data_type: integer
+            description: Delivery time promised at checkout. A delivery that takes longer is late.
+          - name: currency
+            data_type: varchar
 
       - name: courier_deliveries
         description: >
           Courier-app events (assigned, picked up, delivered, failed), one JSONL file per
-          ingestion date. Contains retried events, events that arrive days late, and legacy
-          epoch-millisecond timestamps.
+          ingestion date. Grain: one row per upload of an event, so a retried upload repeats a
+          `courier_event_id`. Events can land in a partition days after they happened.
         meta:
           # struct_pack instead of a {...} literal: dbt-duckdb runs str.format on this template.
           # Every column is read as VARCHAR because event_at mixes strings and epoch numbers.
+          # With `columns` pinned, read_json ignores unknown keys and fills missing ones with
+          # NULL, so the keys are checked separately by
+          # tests/assert_courier_events_have_the_declared_keys.sql.
           external_location: >-
             read_json('{{ env_var('RAW_DATA_DIR', '../data/raw') }}/courier_deliveries/*.jsonl',
               format = 'newline_delimited',
@@ -35,6 +106,24 @@ sources:
                                     courier_id := 'VARCHAR', event_type := 'VARCHAR',
                                     event_at := 'VARCHAR', ingested_at := 'VARCHAR'),
               filename = true)
+        columns:
+          - name: courier_event_id
+            data_type: varchar
+          - name: order_id
+            data_type: varchar
+          - name: courier_id
+            data_type: varchar
+          - name: event_type
+            data_type: varchar
+            description: courier_assigned | picked_up | delivered | delivery_failed.
+          - name: event_at
+            data_type: varchar
+            description: >
+              When it happened on the courier's phone: an ISO-8601 string, or epoch
+              milliseconds (a JSON number) from the legacy app build.
+          - name: ingested_at
+            data_type: varchar
+            description: When the upload reached the lake. The partition is its date.
 
       - name: user_pre_experiment_history
         description: >
@@ -43,6 +132,27 @@ sources:
           that must not leak into the covariate.
         meta:
           external_location: "read_parquet('{{ env_var('RAW_DATA_DIR', '../data/raw') }}/user_pre_experiment_history.parquet')"
+        data_tests:
+          - landed_schema_matches:
+              arguments:
+                source_name: raw
+                table_name: user_pre_experiment_history
+        columns:
+          - name: order_id
+            data_type: varchar
+            description: Not unique in the file (the extract duplicates some rows).
+          - name: user_id
+            data_type: varchar
+          - name: order_placed_at
+            data_type: timestamp
+          - name: order_type
+            data_type: varchar
+          - name: net_order_value
+            data_type: double
+          - name: was_canceled
+            data_type: boolean
+          - name: extracted_at
+            data_type: timestamp
 
       - name: landing_manifest
         description: >

@@ -1,14 +1,48 @@
 version: 2
 
+# The marts schema is the serving boundary: src/stats_engine.py, src/investigation_tools.py,
+# src/ai_readout.py and app/dashboard.py read these tables by column name, several with
+# `select *`. Contracts are enforced for the whole folder (dbt_project.yml), so every column
+# is listed here with its type, and a rename or a type change fails `dbt build` instead of
+# raising a KeyError halfway through `make analyze`.
+#
+# A column has a description only where its name does not already say what it holds.
 models:
   - name: dim_experiment_variants
     description: Variant dimension. One row per experiment variant with its expected allocation.
     columns:
       - name: variant_key
-        description: "`experiment_id:variant`, the key every fact joins on."
+        data_type: varchar
+        description: "`experiment_id:variant` (macros/variant_key.sql), the key every fact joins on."
         data_tests: [unique, not_null]
+      - name: experiment_id
+        data_type: varchar
+      - name: experiment_name
+        data_type: varchar
+      - name: variant
+        data_type: varchar
       - name: is_control
+        data_type: boolean
         data_tests: [not_null]
+      - name: expected_allocation
+        data_type: double
+        description: Share of users the assignment service targets for this variant.
+      - name: variant_description
+        data_type: varchar
+      - name: hypothesis
+        data_type: varchar
+      - name: start_at
+        data_type: timestamp
+        description: Inclusive window start (UTC). Repeated on every variant of the experiment.
+      - name: end_at
+        data_type: timestamp
+        description: Exclusive window end (UTC).
+      - name: pre_period_days
+        data_type: integer
+      - name: randomization_unit
+        data_type: varchar
+      - name: primary_metric
+        data_type: varchar
 
   - name: dim_users
     description: >
@@ -21,8 +55,28 @@ models:
             columns: [experiment_id, user_id]
     columns:
       - name: user_id
+        data_type: varchar
         data_tests: [not_null]
+      - name: experiment_id
+        data_type: varchar
+      - name: platform
+        data_type: varchar
+        description: As logged on the first exposure; later exposures are ignored.
+      - name: city
+        data_type: varchar
+      - name: app_version
+        data_type: varchar
+      - name: first_exposed_at
+        data_type: timestamp
+      - name: is_crossover
+        data_type: boolean
+        description: True if the user was logged in more than one variant. Excluded from the facts.
+      - name: pre_experiment_orders_30d
+        data_type: bigint
+      - name: pre_experiment_net_value_30d
+        data_type: double
       - name: user_segment
+        data_type: varchar
         description: dormant (0 pre-period orders), occasional (1-3), habitual (4+).
         data_tests:
           - not_null
@@ -42,22 +96,40 @@ models:
             columns: [experiment_id, order_id]
     columns:
       - name: order_id
+        data_type: varchar
         data_tests: [not_null]
       - name: user_id
+        data_type: varchar
         data_tests:
           - not_null
           - relationships:
               arguments:
                 to: ref('dim_users')
                 field: user_id
+      - name: experiment_id
+        data_type: varchar
       - name: variant_key
+        data_type: varchar
         data_tests:
           - not_null
           - relationships:
               arguments:
                 to: ref('dim_experiment_variants')
                 field: variant_key
+      - name: variant
+        data_type: varchar
+      - name: placed_at
+        data_type: timestamp
+      - name: order_date
+        data_type: date
+      - name: order_hour
+        data_type: bigint
+        data_tests:
+          - expression_is_true:
+              arguments:
+                expression: "order_hour between 0 and 23"
       - name: daypart
+        data_type: varchar
         description: >
           breakfast 06-10, lunch 11-13, afternoon 14-16, dinner_peak 17-20, late_night 21-05,
           by the hour of placed_at on the project's single UTC clock (cities have no time
@@ -67,74 +139,68 @@ models:
           - accepted_values:
               arguments:
                 values: ["breakfast", "lunch", "afternoon", "dinner_peak", "late_night"]
-      - name: order_hour
+      - name: mins_since_first_exposure
+        data_type: double
+      - name: order_type
+        data_type: varchar
+        description: food | parcel. The only attribute that tells the two businesses apart.
+      - name: order_status
+        data_type: varchar
+        description: Latest CDC state, placed | canceled.
+      - name: is_canceled
+        data_type: boolean
+      - name: canceled_at
+        data_type: timestamp
+      - name: gross_order_value
+        data_type: decimal(12,2)
+        description: Item subtotal, USD.
+      - name: discount_amount
+        data_type: decimal(12,2)
+      - name: net_order_value
+        data_type: decimal(13,2)
+        description: gross_order_value - discount_amount, before the delivery fee.
         data_tests:
+          - not_null
           - expression_is_true:
               arguments:
-                expression: "order_hour between 0 and 23"
+                expression: "net_order_value >= 0"
+      - name: delivery_fee
+        data_type: decimal(12,2)
+      - name: promised_eta_mins
+        data_type: integer
+      - name: courier_id
+        data_type: varchar
+        description: Carried from the courier events. No model aggregates by courier yet.
+      - name: courier_assigned_at
+        data_type: timestamp
+      - name: picked_up_at
+        data_type: timestamp
+      - name: delivered_at
+        data_type: timestamp
       - name: delivery_status
+        data_type: varchar
         data_tests:
           - accepted_values:
               arguments:
                 values: ["delivered", "failed", "in_transit", "assigned", "canceled", "unassigned"]
       - name: delivery_duration_mins
+        data_type: double
         description: Null unless the order was delivered and not canceled.
         data_tests:
           - expression_is_true:
               arguments:
                 expression: "delivery_duration_mins is null or delivery_duration_mins between 1 and 360"
-      - name: net_order_value
-        data_tests:
-          - not_null
-          - expression_is_true:
-              arguments:
-                expression: "net_order_value >= 0"
+      - name: is_late_delivery
+        data_type: boolean
+        description: Took longer than promised_eta_mins. Null wherever delivery_duration_mins is.
+      - name: late_arriving_courier_events
+        data_type: bigint
+        description: How many of the order's courier events were ingested late.
 
   - name: fct_experiment_user_metrics
     description: >
       User-level experiment fact, the input to every statistical test. One row per
       (experiment, clean user), including users who never ordered.
-    columns:
-      - name: user_id
-        data_tests:
-          - not_null
-          - relationships:
-              arguments:
-                to: ref('dim_users')
-                field: user_id
-      - name: variant_key
-        data_tests:
-          - not_null
-          - relationships:
-              arguments:
-                to: ref('dim_experiment_variants')
-                field: variant_key
-      - name: conversion_flag
-        description: 1 if the user placed at least one attributed order, else 0.
-        data_tests:
-          - not_null
-          - accepted_values:
-              arguments:
-                values: [0, 1]
-                quote: false
-      - name: net_order_value
-        description: Net value of the user's completed (non-canceled) attributed orders, USD.
-        data_tests:
-          - not_null
-          - expression_is_true:
-              arguments:
-                expression: "net_order_value >= 0"
-      - name: completed_flag
-        description: 1 if at least one of the user's attributed orders was not canceled, else 0.
-        data_tests:
-          - not_null
-          - accepted_values:
-              arguments:
-                values: [0, 1]
-                quote: false
-      - name: pre_experiment_orders_30d
-        description: CUPED covariate. Completed orders in the 30 days before the start.
-        data_tests: [not_null]
     data_tests:
       - unique_combination:
           arguments:
@@ -147,29 +213,170 @@ models:
               and orders_late <= orders_delivered
               and conversion_flag = (case when orders_placed > 0 then 1 else 0 end)
               and completed_flag = (case when orders_completed > 0 then 1 else 0 end)
+    columns:
+      - name: experiment_id
+        data_type: varchar
+      - name: user_id
+        data_type: varchar
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_users')
+                field: user_id
+      - name: variant_key
+        data_type: varchar
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_experiment_variants')
+                field: variant_key
+      - name: variant
+        data_type: varchar
+      - name: first_exposed_at
+        data_type: timestamp
+      - name: platform
+        data_type: varchar
+      - name: city
+        data_type: varchar
+      - name: orders_placed
+        data_type: bigint
+        description: Attributed orders, canceled ones included.
+      - name: orders_completed
+        data_type: bigint
+        description: Attributed orders that were not canceled.
+      - name: orders_canceled
+        data_type: bigint
+      - name: orders_delivered
+        data_type: bigint
+        description: Completed orders with a `delivered` courier event.
+      - name: orders_late
+        data_type: bigint
+      - name: conversion_flag
+        data_type: integer
+        description: 1 if the user placed at least one attributed order, else 0.
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: [0, 1]
+                quote: false
+      - name: completed_flag
+        data_type: integer
+        description: 1 if at least one of the user's attributed orders was not canceled, else 0.
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: [0, 1]
+                quote: false
+      - name: net_order_value
+        data_type: double
+        description: >
+          Net value of the user's completed (non-canceled) attributed orders, USD. Summed as
+          DECIMAL from fct_orders, then cast: DOUBLE is the type the statistics need.
+        data_tests:
+          - not_null
+          - expression_is_true:
+              arguments:
+                expression: "net_order_value >= 0"
+      - name: total_delivery_mins
+        data_type: double
+        description: Sum of delivery_duration_mins over the user's delivered orders; 0 if none.
+      - name: pre_experiment_orders_30d
+        data_type: bigint
+        description: CUPED covariate. Completed orders in the 30 days before the start.
+        data_tests: [not_null]
+      - name: pre_experiment_net_value_30d
+        data_type: double
 
   - name: mart_experiment_summary
-    description: Variant-level rollup for BI and the decision memo. One row per variant.
+    description: >
+      Variant-level rollup for BI and the decision memo. One row per variant. Every rate is a
+      ratio of sums over fct_experiment_user_metrics, and these are the definitions the
+      dashboard and the memo print (the engine's own are pinned to them by
+      tests/test_stats_engine.py::test_engine_levels_equal_the_summary_mart).
     columns:
+      - name: experiment_id
+        data_type: varchar
       - name: variant_key
+        data_type: varchar
         data_tests: [unique, not_null]
+      - name: variant
+        data_type: varchar
+      - name: is_control
+        data_type: boolean
+      - name: expected_allocation
+        data_type: double
       - name: users
+        data_type: bigint
+        description: Clean (non-crossover) users with an in-window exposure. Funnel stage 1.
         data_tests: [not_null]
+      - name: observed_allocation
+        data_type: double
+      - name: converted_users
+        data_type: bigint
+        description: Users with at least one attributed order. Funnel stage 2.
       - name: conversion_rate
+        data_type: double
+        description: converted_users / users. Primary metric.
         data_tests:
           - expression_is_true:
               arguments:
                 expression: "conversion_rate between 0 and 1"
+      - name: users_with_completed_order
+        data_type: bigint
+        description: Users with at least one attributed order that was not canceled. Funnel stage 3.
+      - name: completed_conversion_rate
+        data_type: double
+      - name: users_with_on_time_delivery
+        data_type: bigint
+        description: Users with at least one delivery inside the promised ETA. Funnel stage 4.
+      - name: orders_placed
+        data_type: bigint
+      - name: orders_completed
+        data_type: bigint
+      - name: orders_canceled
+        data_type: bigint
+      - name: orders_delivered
+        data_type: bigint
+      - name: orders_late
+        data_type: bigint
       - name: order_cancel_rate
+        data_type: double
+        description: orders_canceled / orders_placed. Guardrail.
         data_tests:
           - expression_is_true:
               arguments:
                 expression: "order_cancel_rate between 0 and 1"
+      - name: net_order_value
+        data_type: double
+      - name: net_order_value_per_user
+        data_type: double
+        description: net_order_value / users, users without an order included.
+      - name: orders_per_user
+        data_type: double
+        description: orders_completed / users.
+      - name: avg_order_value
+        data_type: double
+        description: net_order_value / orders_completed.
+      - name: avg_delivery_duration_mins
+        data_type: double
+        description: Total delivery minutes / orders_delivered. Guardrail.
+      - name: p50_delivery_duration_mins
+        data_type: double
+      - name: p90_delivery_duration_mins
+        data_type: double
       - name: late_delivery_rate
+        data_type: double
+        description: orders_late / orders_delivered. Guardrail.
         data_tests:
           - expression_is_true:
               arguments:
                 expression: "late_delivery_rate between 0 and 1"
+      - name: avg_pre_experiment_orders_30d
+        data_type: double
 
   - name: mart_experiment_daily
     description: >
@@ -190,21 +397,78 @@ models:
               and orders_late <= orders_delivered
               and conversion_rate between 0 and 1
     columns:
+      - name: experiment_id
+        data_type: varchar
       - name: variant_key
+        data_type: varchar
         data_tests:
           - not_null
           - relationships:
               arguments:
                 to: ref('dim_experiment_variants')
                 field: variant_key
+      - name: variant
+        data_type: varchar
       - name: day_index
+        data_type: bigint
         description: >
           1 = first day of the experiment; cumulative values are as of the end of it. The last
           day is the window length in the experiments seed
           (assert_daily_mart_covers_the_experiment_window).
         data_tests: [not_null]
+      - name: as_of
+        data_type: timestamp
+        description: End of the day, exclusive (start_at + day_index days).
       - name: users
+        data_type: bigint
         data_tests: [not_null]
+      - name: converted_users
+        data_type: bigint
+      - name: conversion_rate
+        data_type: double
+      - name: orders_placed
+        data_type: bigint
+      - name: orders_canceled
+        data_type: bigint
+      - name: orders_delivered
+        data_type: bigint
+      - name: orders_late
+        data_type: bigint
+      - name: order_cancel_rate
+        data_type: double
+      - name: avg_delivery_duration_mins
+        data_type: double
+      - name: late_delivery_rate
+        data_type: double
+      - name: sum_x
+        data_type: double
+        description: >
+          Sum over users of the CUPED covariate X (pre_experiment_orders_30d). This and the
+          sum_* columns below are per-user sums of squares and cross-products, from which
+          src/sequential.py rebuilds each look's variance without re-reading user rows.
+      - name: sum_x_sq
+        data_type: double
+      - name: sum_converted_x
+        data_type: double
+        description: Sum of X over users who have converted so far (the X*Y cross-product).
+      - name: sum_placed_sq
+        data_type: double
+      - name: sum_canceled_sq
+        data_type: double
+      - name: sum_placed_canceled
+        data_type: double
+      - name: sum_delivered_sq
+        data_type: double
+      - name: total_delivery_mins
+        data_type: double
+      - name: sum_delivery_mins_sq
+        data_type: double
+      - name: sum_delivered_delivery_mins
+        data_type: double
+      - name: sum_late_sq
+        data_type: double
+      - name: sum_delivered_late
+        data_type: double
 
   - name: mart_data_quality_by_variant
     description: >
@@ -219,7 +483,20 @@ models:
           arguments:
             expression: "affected_rows >= 0 and affected_rows <= rows_at_risk and rate between 0 and 1"
     columns:
+      - name: experiment_id
+        data_type: varchar
+      - name: variant_key
+        data_type: varchar
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_experiment_variants')
+                field: variant_key
+      - name: variant
+        data_type: varchar
       - name: check_name
+        data_type: varchar
         data_tests:
           - not_null
           - accepted_values:
@@ -230,27 +507,35 @@ models:
                   - pre_exposure_orders
                   - late_arriving_courier_events
                   - orders_without_delivery_outcome
-      - name: variant_key
-        data_tests:
-          - not_null
-          - relationships:
-              arguments:
-                to: ref('dim_experiment_variants')
-                field: variant_key
+      - name: affected_rows
+        data_type: bigint
+      - name: rows_at_risk
+        data_type: bigint
+      - name: rate
+        data_type: double
 
   - name: mart_data_quality_audit
     description: >
       Pipeline health. One row per data-quality check with the number of rows the pipeline
       removed, excluded or repaired. Every count is checked against the generator's ground truth.
     columns:
+      - name: check_order
+        data_type: integer
+      - name: source_table
+        data_type: varchar
       - name: check_name
+        data_type: varchar
         data_tests: [unique, not_null]
       - name: action
+        data_type: varchar
         data_tests:
           - accepted_values:
               arguments:
                 values: ["removed", "repaired", "excluded"]
+      - name: description
+        data_type: varchar
       - name: affected_rows
+        data_type: bigint
         data_tests:
           - not_null
           - expression_is_true:
@@ -263,4 +548,17 @@ models:
       it writes, and readers refuse to combine artifacts from different batches.
     columns:
       - name: run_id
+        data_type: varchar
         data_tests: [unique, not_null]
+      - name: scenario
+        data_type: varchar
+      - name: generator_version
+        data_type: varchar
+      - name: landed_user_exposures
+        data_type: bigint
+      - name: landed_checkout_orders
+        data_type: bigint
+      - name: landed_courier_deliveries
+        data_type: bigint
+      - name: landed_user_pre_experiment_history
+        data_type: bigint
